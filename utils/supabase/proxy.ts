@@ -10,19 +10,38 @@ import {
 } from "@/utils/supabase/superadmin";
 
 const isPublicRoute = (pathname: string) =>
-  pathname === "/login" || pathname.startsWith("/auth/callback");
+  pathname === "/login" || isAuthCallback(pathname);
 
-const redirectToLogin = (request: NextRequest, error?: string) => {
+const isAuthCallback = (pathname: string) => pathname.startsWith("/auth/callback");
+
+/**
+ * Redirects while keeping any cookies the Supabase client wrote on `from` (for example clearing an expired
+ * session), which a fresh redirect response would otherwise drop.
+ */
+const redirectWithCookies = (url: URL, from: NextResponse) => {
+  const redirect = NextResponse.redirect(url);
+  for (const cookie of from.cookies.getAll()) redirect.cookies.set(cookie);
+  return redirect;
+};
+
+const redirectToLogin = (request: NextRequest, from: NextResponse, error?: string) => {
   const loginUrl = new URL("/login", request.url);
 
   if (error) {
     loginUrl.searchParams.set("error", error);
   }
 
-  return NextResponse.redirect(loginUrl);
+  return redirectWithCookies(loginUrl, from);
 };
 
 export const updateSession = async (request: NextRequest) => {
+  // The OAuth callback sets the new session itself. Checking the old session here could refresh a stale one,
+  // fail, and add a cookie deletion to the same response that sets the new session, which signs the user
+  // straight back out (they land on /login with no error and have to sign in twice).
+  if (isAuthCallback(request.nextUrl.pathname)) {
+    return NextResponse.next();
+  }
+
   let response = NextResponse.next({
     request: {
       headers: request.headers,
@@ -67,21 +86,21 @@ export const updateSession = async (request: NextRequest) => {
 
       const isSuperadmin = await isSuperadminProfile(supabase, user.id);
       if (isSuperadmin) {
-        return NextResponse.redirect(new URL("/", request.url));
+        return redirectWithCookies(new URL("/", request.url), response);
       }
 
       await supabase.auth.signOut({ scope: "local" });
-      return redirectToLogin(request, SUPERADMIN_REQUIRED_ERROR_MESSAGE);
+      return redirectToLogin(request, response, SUPERADMIN_REQUIRED_ERROR_MESSAGE);
     }
 
     if (!user) {
-      return redirectToLogin(request);
+      return redirectToLogin(request, response);
     }
 
     const isSuperadmin = await isSuperadminProfile(supabase, user.id);
     if (!isSuperadmin) {
       await supabase.auth.signOut({ scope: "local" });
-      return redirectToLogin(request, SUPERADMIN_REQUIRED_ERROR_MESSAGE);
+      return redirectToLogin(request, response, SUPERADMIN_REQUIRED_ERROR_MESSAGE);
     }
 
     return response;
@@ -92,6 +111,6 @@ export const updateSession = async (request: NextRequest) => {
       return response;
     }
 
-    return redirectToLogin(request, "Authentication check failed.");
+    return redirectToLogin(request, response, "Authentication check failed.");
   }
 };
