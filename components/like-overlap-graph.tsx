@@ -74,8 +74,9 @@ const TOP_GROUP_CAPTIONS = 3;
 const MIN_GROUP_LIKE_SHARE = 0.3;
 /** A group is named after a humor style only if that style's share of its likes is at least this much above everyone's. */
 const MIN_STYLE_LIFT_FOR_NAME = 0.03;
-/** Graph labels shorten style names past this length so neighboring labels don't collide. */
-const MAX_LABEL_STYLE_CHARS = 16;
+/** Graph labels wrap tag names onto lines of this many characters (at most two lines per name) so neighbors don't collide. */
+const MAX_LABEL_LINE_CHARS = 16;
+const MAX_LABEL_LINES_PER_NAME = 2;
 /** A group's rate for a caption is only compared when at least this many members saw it. */
 const MIN_VIEWERS_TO_COMPARE = 5;
 const DISAGREEMENT_COUNT = 5;
@@ -130,6 +131,25 @@ const groupColor = (group: number | undefined) =>
 const formatPercent = (value: number) => `${Math.round(value * 100)}%`;
 
 const truncate = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
+
+/**
+ * Splits a tag name into lines of at most `max` characters, breaking at spaces or after hyphens
+ * ("Micro-" / "Observation"); only a line that still doesn't fit is shortened.
+ */
+const wrapLabel = (text: string, max: number, maxLines: number) => {
+  const join = (left: string, right: string) => (left.endsWith("-") ? `${left}${right}` : `${left} ${right}`);
+  const pieces = text.split(/\s+/).flatMap((word) => word.split(/(?<=-)/));
+  const lines: string[] = [];
+  for (const piece of pieces) {
+    const last = lines[lines.length - 1];
+    if (last !== undefined && join(last, piece).length <= max) lines[lines.length - 1] = join(last, piece);
+    else lines.push(piece);
+  }
+  if (lines.length <= maxLines) return lines.map((line) => truncate(line, max));
+  const kept = lines.slice(0, maxLines);
+  kept[maxLines - 1] = truncate(lines.slice(maxLines - 1).reduce(join), max);
+  return kept;
+};
 
 /**
  * How much more alike a group's members are with each other than with everyone else shown,
@@ -195,6 +215,16 @@ export function LikeOverlapGraph({
     return () => observer.disconnect();
   }, []);
   const focus = hovered ?? pinned;
+  const [searchText, setSearchText] = useState("");
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const personHeadingRef = useRef<HTMLHeadingElement>(null);
+  /** Set when a person is opened from the keyboard-reachable controls, so focus moves to their details. */
+  const focusPersonOnOpen = useRef(false);
+  useEffect(() => {
+    if (pinned === null || !focusPersonOnOpen.current) return;
+    focusPersonOnOpen.current = false;
+    personHeadingRef.current?.focus();
+  }, [pinned]);
 
   const pairs = useMemo<Pair[]>(
     () =>
@@ -510,6 +540,20 @@ export function LikeOverlapGraph({
     };
   }, [pinned, graph, groups.members, similarityBetween, data.nodes, data.captions]);
 
+  /** Lines of each group's label on the graph: "Group N", then its name and distinguishing trait, wrapped. */
+  const labelLines = useMemo(() => {
+    const lines = new Map<number, string[]>();
+    for (const [group, name] of groups.nameByGroup) {
+      lines.set(group, [
+        `Group ${group + 1}`,
+        ...[name.style, name.trait].flatMap((text) =>
+          text ? wrapLabel(text, MAX_LABEL_LINE_CHARS, MAX_LABEL_LINES_PER_NAME) : [],
+        ),
+      ]);
+    }
+    return lines;
+  }, [groups.nameByGroup]);
+
   const radiusOf = (node: number) =>
     mode === "shared"
       ? radiusFor(data.nodes[node]?.liked ?? 0, maxLiked)
@@ -606,9 +650,8 @@ export function LikeOverlapGraph({
           if (members.length < MIN_GROUP_SIZE) return [];
           const xs = members.map((node) => node.x ?? 0);
           const top = Math.min(...members.map((node) => (node.y ?? 0) - radius(node.index)));
-          // Up to three lines (number, humor style, distinguishing trait) sit above the group's topmost dot.
-          const name = groups.nameByGroup.get(group);
-          const extraLines = [name?.style, name?.trait].filter(Boolean).length;
+          // The label's lines (number, name, distinguishing trait) sit above the group's topmost dot.
+          const extraLines = (labelLines.get(group)?.length ?? 1) - 1;
           return [{ group, x: (Math.min(...xs) + Math.max(...xs)) / 2, y: top - 8 - 13 * extraLines }];
         })
       : [];
@@ -620,7 +663,7 @@ export function LikeOverlapGraph({
     const width = Math.max(...xs, 0) + PADDING - minX;
     const height = Math.max(...ys, 0) + PADDING - minY;
     return { nodes, links, labels, low, high, viewBox: `${minX} ${minY} ${Math.max(width, 1)} ${Math.max(height, 1)}` };
-  }, [graph, mode, data.nodes, maxLiked, layoutMode, aspect, groups.nameByGroup]);
+  }, [graph, mode, data.nodes, maxLiked, layoutMode, aspect, labelLines]);
 
   const edgeWidth = (value: number) =>
     layout.high === layout.low ? 2 : 0.6 + 4.4 * ((value - layout.low) / (layout.high - layout.low));
@@ -639,6 +682,40 @@ export function LikeOverlapGraph({
   const hoverPartners = hovered === null ? [] : (graph.partners.get(hovered) ?? []).slice(0, TOP_PARTNERS);
   const modeOption = MODE_OPTIONS.find((option) => option.value === mode);
   const hiddenForLikes = data.nodes.length - graph.eligibleCount;
+
+  /** Search suggestions: "Name · Group 2 · Wordplay" → node index, for everyone shown in the graph. */
+  const participantByOption = new Map<string, number>();
+  for (const node of graph.nodeIndexes) {
+    const option = `${data.nodes[node]?.label ?? "?"} · ${groupLabel(graph.groupOf.get(node))}`;
+    if (!participantByOption.has(option)) participantByOption.set(option, node);
+  }
+
+  const pickParticipant = (text: string) => {
+    const query = text.trim().toLowerCase();
+    if (!query) return;
+    const exact = participantByOption.get(text);
+    const matches =
+      exact !== undefined
+        ? [exact]
+        : graph.nodeIndexes.filter((node) => data.nodes[node]?.label.toLowerCase().includes(query));
+    if (matches.length !== 1) {
+      setSearchError(
+        matches.length === 0
+          ? "Nobody shown in the network matches. They may be hidden by the minimum likes."
+          : `${matches.length} people match. Keep typing or pick one from the list.`,
+      );
+      return;
+    }
+    setSearchError(null);
+    setSelectedGroup(null);
+    focusPersonOnOpen.current = true;
+    setPinned(matches[0] as number);
+  };
+
+  const toggleGroup = (group: number) => {
+    setPinned(null);
+    setSelectedGroup((current) => (current === group ? null : group));
+  };
 
   const resetSelection = () => {
     setPinned(null);
@@ -739,6 +816,88 @@ export function LikeOverlapGraph({
           : " Free: positions come only from the lines, so groups can overlap."}
       </p>
 
+      <div className="flex flex-wrap items-end gap-4 text-sm">
+        <form
+          className="space-y-1"
+          onSubmit={(event) => {
+            event.preventDefault();
+            pickParticipant(searchText);
+          }}
+        >
+          <label htmlFor="participant-search" className="app-muted block">
+            Find a participant
+          </label>
+          <div className="flex gap-2">
+            <input
+              id="participant-search"
+              list="participant-search-options"
+              value={searchText}
+              onChange={(event) => {
+                setSearchText(event.target.value);
+                setSearchError(null);
+                // Picking from the suggestion list sets the full value; open that person right away.
+                if (participantByOption.has(event.target.value)) pickParticipant(event.target.value);
+              }}
+              placeholder="Name or email"
+              aria-describedby={searchError ? "participant-search-error" : undefined}
+              className="app-input h-9 w-64 rounded-md px-2 text-sm outline-none"
+            />
+            <button type="submit" className="app-button rounded-md px-3 py-1 text-sm">
+              Show
+            </button>
+          </div>
+          <datalist id="participant-search-options">
+            {[...participantByOption.keys()].map((option) => (
+              <option key={option} value={option} />
+            ))}
+          </datalist>
+          {searchError ? (
+            <p id="participant-search-error" role="alert" className="text-xs text-red-600 dark:text-red-400">
+              {searchError}
+            </p>
+          ) : null}
+        </form>
+      </div>
+
+      {groups.summaries.length > 0 ? (
+        <div className="space-y-1 text-sm">
+          <p className="app-muted text-xs" id="graph-legend-label">
+            Groups (click to highlight):
+          </p>
+          <ul className="flex flex-wrap gap-2" aria-labelledby="graph-legend-label">
+            {groups.summaries.map((summary) => (
+              <li key={summary.group}>
+                <button
+                  type="button"
+                  aria-pressed={selectedGroup === summary.group}
+                  onClick={() => toggleGroup(summary.group)}
+                  className={`app-button flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs ${
+                    selectedGroup === summary.group ? "outline outline-2 outline-[var(--foreground)]" : ""
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
+                    style={{ background: groupColor(summary.group) }}
+                  />
+                  {groupLabel(summary.group)}
+                </button>
+              </li>
+            ))}
+            {groups.inSmallGroups > 0 || groups.summaries.some((summary) => summary.group >= GROUP_COLOR_COUNT) ? (
+              <li className="app-muted flex items-center gap-1.5 px-2 py-0.5 text-xs">
+                <span
+                  aria-hidden="true"
+                  className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
+                  style={{ background: groupColor(undefined) }}
+                />
+                Gray: smaller groups
+              </li>
+            ) : null}
+          </ul>
+        </div>
+      ) : null}
+
       {/* Below 40rem the drawing keeps a minimum width and scrolls sideways inside its panel instead of shrinking. */}
       <p className="app-muted text-xs sm:hidden">Swipe sideways inside the panel to see the whole network.</p>
       <div className="app-table-shell h-[32rem] overflow-x-auto overflow-y-hidden rounded-xl sm:h-[36rem]">
@@ -747,7 +906,7 @@ export function LikeOverlapGraph({
           viewBox={layout.viewBox}
           className="block h-full w-full min-w-[40rem]"
           role="img"
-          aria-label="Network of participants linked to their closest matches by shared likes, colored by group. The group summaries and top pairs table below list the same data."
+          aria-label="Network of participants linked to their closest matches by shared likes, colored by group. Use Find a participant above to open anyone's details; the group summaries and top pairs table below list the same data."
           onClick={resetSelection}
         >
           <g>
@@ -839,21 +998,28 @@ export function LikeOverlapGraph({
                 }}
                 className="pointer-events-none select-none"
               >
-                <tspan x={label.x}>Group {label.group + 1}</tspan>
-                {[groups.nameByGroup.get(label.group)?.style, groups.nameByGroup.get(label.group)?.trait]
-                  .filter((line): line is string => Boolean(line))
-                  .map((line) => (
-                    <tspan key={line} x={label.x} dy={13} fontSize={10} fontWeight={500}>
-                      {truncate(line, MAX_LABEL_STYLE_CHARS)}
+                {(labelLines.get(label.group) ?? [`Group ${label.group + 1}`]).map((line, index) =>
+                  index === 0 ? (
+                    <tspan key={index} x={label.x}>
+                      {line}
                     </tspan>
-                  ))}
+                  ) : (
+                    <tspan key={index} x={label.x} dy={13} fontSize={10} fontWeight={500}>
+                      {line}
+                    </tspan>
+                  ),
+                )}
               </text>
             ))}
           </g>
         </svg>
       </div>
 
-      <p className="min-h-5 text-sm" aria-live="polite">
+      {/* Announces only deliberate picks (click, search, match buttons), not mouse hovering. */}
+      <p className="sr-only" aria-live="polite">
+        {person ? `Showing details for ${data.nodes[person.index]?.label}, ${groupLabel(person.own)}.` : ""}
+      </p>
+      <p className="min-h-5 text-sm">
         {hoverNode && hovered !== null ? (
           <>
             <strong>{hoverNode.label}</strong> ({groupLabel(graph.groupOf.get(hovered))}): liked {hoverNode.liked} of{" "}
@@ -871,8 +1037,8 @@ export function LikeOverlapGraph({
           </>
         ) : (
           <span className="app-muted">
-            Hover over a participant for a quick look; click for details. Click a group below to highlight it and see
-            its heatmap.
+            Hover over a participant for a quick look; click a dot or use Find a participant for details. Click a group
+            to highlight it and see its heatmap.
           </span>
         )}
       </p>
@@ -881,7 +1047,9 @@ export function LikeOverlapGraph({
         <section className="app-card space-y-2 rounded-xl p-4 text-sm" aria-label={`Details for ${data.nodes[person.index]?.label}`}>
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <h3 className="text-base font-semibold">{data.nodes[person.index]?.label}</h3>
+              <h3 ref={personHeadingRef} tabIndex={-1} className="text-base font-semibold outline-none">
+                {data.nodes[person.index]?.label}
+              </h3>
               <p className="flex flex-wrap items-center gap-2">
                 <span
                   aria-hidden="true"
@@ -936,7 +1104,10 @@ export function LikeOverlapGraph({
                   <li key={other}>
                     <button
                       type="button"
-                      onClick={() => setPinned(other)}
+                      onClick={() => {
+                        focusPersonOnOpen.current = true;
+                        setPinned(other);
+                      }}
                       className="app-button flex items-center gap-2 rounded-md px-3 py-1 text-left text-xs"
                     >
                       <span
@@ -959,7 +1130,7 @@ export function LikeOverlapGraph({
         </section>
       ) : null}
 
-      <section className="space-y-2">
+      <section id="participant-groups" className="scroll-mt-6 space-y-2">
         <h3 className="text-base font-semibold">Groups</h3>
         <p className="app-muted text-xs">
           People with similar likes, found automatically and listed largest first. Click a group to highlight it and see
@@ -994,25 +1165,36 @@ export function LikeOverlapGraph({
             const isSelected = selectedGroup === summary.group;
             return (
               <li key={summary.group}>
-                <button
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => {
-                    setPinned(null);
-                    setSelectedGroup(isSelected ? null : summary.group);
-                  }}
-                  className={`app-card w-full space-y-1 rounded-lg p-3 text-left text-sm ${
+                {/* The card is a plain region; its Highlight button is the control (clicking the card is a mouse shortcut). */}
+                <article
+                  aria-labelledby={`group-card-${summary.group}`}
+                  onClick={() => toggleGroup(summary.group)}
+                  className={`app-card h-full cursor-pointer space-y-1 rounded-lg p-3 text-sm ${
                     isSelected ? "outline outline-2 outline-[var(--foreground)]" : ""
                   }`}
                 >
-                  <span className="flex flex-wrap items-center gap-2 font-semibold">
-                    <span
-                      aria-hidden="true"
-                      className="inline-block h-3 w-3 rounded-full"
-                      style={{ background: groupColor(summary.group) }}
-                    />
-                    {groupLabel(summary.group)}
-                  </span>
+                  <div className="flex items-start justify-between gap-2">
+                    <h4 id={`group-card-${summary.group}`} className="flex flex-wrap items-center gap-2 font-semibold">
+                      <span
+                        aria-hidden="true"
+                        className="inline-block h-3 w-3 rounded-full"
+                        style={{ background: groupColor(summary.group) }}
+                      />
+                      {groupLabel(summary.group)}
+                    </h4>
+                    <button
+                      type="button"
+                      aria-pressed={isSelected}
+                      aria-label={`Highlight ${groupLabel(summary.group)}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        toggleGroup(summary.group);
+                      }}
+                      className="app-button shrink-0 rounded-md px-2 py-0.5 text-xs"
+                    >
+                      {isSelected ? "Highlighted" : "Highlight"}
+                    </button>
+                  </div>
                   <span className="app-muted block text-xs">
                     {summary.people.length} people · {summary.averageLikes.toFixed(1)} likes on average
                   </span>
@@ -1077,7 +1259,7 @@ export function LikeOverlapGraph({
                   ) : (
                     <span className="app-muted block">No caption stands out for this group.</span>
                   )}
-                </button>
+                </article>
               </li>
             );
           })}
@@ -1113,14 +1295,20 @@ export function LikeOverlapGraph({
         </section>
       ) : null}
 
-      {disagreements.length > 0 ? (
-        <section className="space-y-2">
+      {groups.summaries.length > 1 ? (
+        <section id="group-disagreements" className="scroll-mt-6 space-y-2">
           <h3 className="text-base font-semibold">Where groups disagree</h3>
           <p className="app-muted text-xs">
             Captions with the biggest gap between the group that liked them most and the group that liked them least,
             among members who saw them (at least {MIN_VIEWERS_TO_COMPARE} per group). Some gap is expected, since groups
             are formed from likes.
           </p>
+          {disagreements.length === 0 ? (
+            <p className="app-muted text-sm">
+              No caption was seen by enough members of two groups with a gap of at least{" "}
+              {Math.round(MIN_DISAGREEMENT_GAP * 100)} pts.
+            </p>
+          ) : null}
           <ul className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {disagreements.map(({ caption, high, low, overall }) => (
               <li key={caption.caption_id} className="app-card overflow-hidden rounded-xl">

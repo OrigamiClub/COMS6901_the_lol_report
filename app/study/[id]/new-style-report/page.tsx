@@ -30,6 +30,17 @@ const MS_PER_MINUTE = 1000 * 60;
 /** Heatmap cells seen by fewer people than this are left uncolored. */
 const HEATMAP_MIN_VIEWERS = 30;
 
+/** Links in the section menu under the header; ids match the sections below (and inside the participant network). */
+const REPORT_SECTIONS = [
+  { id: "report-overview", label: "Overview" },
+  { id: "humor-tag-heatmap", label: "Humor × subject heatmap" },
+  { id: "like-overlap-graph", label: "Participant network" },
+  { id: "participant-groups", label: "Groups" },
+  { id: "group-disagreements", label: "Where groups disagree" },
+  { id: "caption-breakdown", label: "Captions" },
+  { id: "user-breakdown", label: "Users" },
+];
+
 type NewStyleReportSearchParams = Promise<{
   minUserNavigationEvents?: string;
 }>;
@@ -1055,7 +1066,20 @@ export default async function NewStyleReportPage({
           ) : null}
         </header>
 
-        <section className="grid gap-3 md:grid-cols-3">
+        {/* Not sticky: a pinned bar would slide over meme images and captions while scrolling. */}
+        <nav aria-label="Report sections" className="app-card rounded-xl px-4 py-3">
+          <ul className="flex flex-wrap gap-x-4 gap-y-2 text-sm">
+            {REPORT_SECTIONS.map((section) => (
+              <li key={section.id}>
+                <a href={`#${section.id}`} className="underline-offset-2 hover:underline">
+                  {section.label}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </nav>
+
+        <section id="report-overview" aria-label="Overview" className="grid scroll-mt-6 gap-3 md:grid-cols-3">
           <article className="app-card app-stat-card-teal rounded-xl p-4">
             <p className="app-kicker text-xs font-semibold uppercase tracking-wide">
               Users
@@ -1165,7 +1189,7 @@ export default async function NewStyleReportPage({
           )}
         </section>
 
-        <section className="space-y-2">
+        <section id="caption-breakdown" className="scroll-mt-6 space-y-2">
           <div>
             <h2 className="text-lg font-semibold">Caption Breakdown</h2>
             <p className="app-muted text-sm">Every caption mapped to the selected study.</p>
@@ -1177,7 +1201,7 @@ export default async function NewStyleReportPage({
           )}
         </section>
 
-        <section className="space-y-2">
+        <section id="user-breakdown" className="scroll-mt-6 space-y-2">
           <div className="flex flex-wrap items-end justify-between gap-2">
             <div>
               <h2 className="text-lg font-semibold">User Breakdown</h2>
