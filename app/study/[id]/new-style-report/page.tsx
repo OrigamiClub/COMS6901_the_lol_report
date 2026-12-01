@@ -816,6 +816,7 @@ const buildNewStyleReport = ({
         image_url: image?.url ?? null,
         image_description: image?.image_description ?? null,
         style: null,
+        subject: null,
         style_tag_id: null,
         subject_tag_id: null,
       });
@@ -1149,6 +1150,7 @@ export default async function NewStyleReportPage({
                   return {
                     ...caption,
                     style: style?.name ?? null,
+                    subject: subject?.name ?? null,
                     style_tag_id: style?.id ?? null,
                     subject_tag_id: subject?.id ?? null,
                   };

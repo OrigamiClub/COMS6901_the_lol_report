@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   forceCenter,
   forceCollide,
@@ -33,6 +33,8 @@ export type LikeGraphData = {
     image_url: string | null;
     image_description: string | null;
     style: string | null;
+    /** Primary subject tag name of the caption's image. */
+    subject: string | null;
     style_tag_id: number | null;
     subject_tag_id: number | null;
   }[];
@@ -90,6 +92,14 @@ const FIT_RATIO = 1.1;
 const BETWEEN_RATIO = 0.9;
 const PERSON_MATCHES = 3;
 const LAYOUT_TICKS = 300;
+/** Width ÷ height assumed before the drawing is measured (a wide desktop panel). */
+const DEFAULT_ASPECT = 1.4;
+/**
+ * The group ring stretches to the drawing's shape only within this range: beyond it, groups at the ends of
+ * the long axis crowd each other (on study 122 the gap between clusters stays ≥18 units inside it).
+ */
+const MIN_ASPECT = 0.8;
+const MAX_ASPECT = 1.4;
 const PADDING = 24;
 const TOP_PARTNERS = 5;
 const TOP_PAIRS = 25;
@@ -168,6 +178,22 @@ export function LikeOverlapGraph({
   const [pinned, setPinned] = useState<number | null>(null);
   const [selectedGroup, setSelectedGroup] = useState<number | null>(null);
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("grouped");
+  // The layout is stretched to the panel's shape (tall on phones, wide on desktops) so the graph fills it
+  // instead of shrinking to fit a circle. Rounded so small resizes don't re-run the layout.
+  const containerRef = useRef<SVGSVGElement>(null);
+  const [aspect, setAspect] = useState(DEFAULT_ASPECT);
+  useEffect(() => {
+    const element = containerRef.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry?.contentRect ?? { width: 0, height: 0 };
+      if (width <= 0 || height <= 0) return;
+      const next = Math.round(Math.min(Math.max(width / height, MIN_ASPECT), MAX_ASPECT) * 10) / 10;
+      setAspect((current) => (current === next ? current : next));
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
   const focus = hovered ?? pinned;
 
   const pairs = useMemo<Pair[]>(
@@ -261,23 +287,34 @@ export function LikeOverlapGraph({
       }
       return (caption: number) => (counts.get(caption) ?? 0) / Math.max(people.length, 1);
     };
-    /** Share of `people`'s likes that went to each humor style. */
-    const styleShare = (people: number[]) => {
+    /** Share of `people`'s likes that went to each humor style (or image subject). */
+    const tagShare = (people: number[], dimension: "style" | "subject") => {
       const counts = new Map<string, number>();
       let total = 0;
       for (const person of people) {
         for (const caption of data.nodes[person]?.liked_captions ?? []) {
-          const style = data.captions[caption]?.style;
-          if (!style) continue;
-          counts.set(style, (counts.get(style) ?? 0) + 1);
+          const tag = data.captions[caption]?.[dimension];
+          if (!tag) continue;
+          counts.set(tag, (counts.get(tag) ?? 0) + 1);
           total += 1;
         }
       }
-      return (style: string) => (counts.get(style) ?? 0) / Math.max(total, 1);
+      return (tag: string) => (counts.get(tag) ?? 0) / Math.max(total, 1);
     };
     const overallCaption = likeShare(graph.nodeIndexes);
-    const overallStyle = styleShare(graph.nodeIndexes);
-    const styleNames = [...new Set(data.captions.flatMap((caption) => (caption.style ? [caption.style] : [])))];
+    const overall = { style: tagShare(graph.nodeIndexes, "style"), subject: tagShare(graph.nodeIndexes, "subject") };
+    const tagNames = {
+      style: [...new Set(data.captions.flatMap((caption) => (caption.style ? [caption.style] : [])))],
+      subject: [...new Set(data.captions.flatMap((caption) => (caption.subject ? [caption.subject] : [])))],
+    };
+    /** Tags this group over-likes by at least `minLift`, biggest lift first. */
+    const leanings = (people: number[], dimension: "style" | "subject", minLift = MIN_STYLE_LIFT_FOR_NAME) => {
+      const share = tagShare(people, dimension);
+      return tagNames[dimension]
+        .map((name) => ({ name, lift: share(name) - overall[dimension](name) }))
+        .filter((tag) => tag.lift >= minLift)
+        .sort((x, y) => y.lift - x.lift);
+    };
 
     // Similarity for every pair shown (pairs with no shared likes are absent, i.e. 0).
     const shown = new Set(graph.nodeIndexes);
@@ -310,23 +347,55 @@ export function LikeOverlapGraph({
           .filter((row) => row.group >= MIN_GROUP_LIKE_SHARE && row.group > row.overall)
           .sort((x, y) => y.group - y.overall - (x.group - x.overall))
           .slice(0, TOP_GROUP_CAPTIONS);
-        const groupStyle = styleShare(people);
-        const style = styleNames
-          .map((name) => ({ name, lift: groupStyle(name) - overallStyle(name) }))
-          .sort((x, y) => y.lift - x.lift)[0];
-        const leaning = style && style.lift >= MIN_STYLE_LIFT_FOR_NAME ? style : null;
+        const styles = leanings(people, "style");
         return {
           group,
           people,
           averageLikes: people.reduce((sum, person) => sum + (data.nodes[person]?.liked ?? 0), 0) / people.length,
           favorites,
-          style: leaning,
+          style: styles[0] ?? null,
+          subject: leanings(people, "subject")[0] ?? null,
+          shares: { style: tagShare(people, "style"), subject: tagShare(people, "subject") },
           strength: strengthOf(people),
         };
       });
+
+    // Name = the humor style the group over-likes most, or its image subject when no style stands out.
+    // Groups that end up with the same name add the style or subject they like most compared with the other
+    // groups of that name (their own share of likes minus those groups' average share), so the trait names
+    // what actually separates them.
+    const primaryName = (summary: (typeof summaries)[number]) => summary.style?.name ?? summary.subject?.name ?? null;
+    const nameByGroup = new Map<
+      number,
+      { style: string | null; trait: string | null; traitGap: number; peers: number[] }
+    >();
+    for (const summary of summaries) {
+      const name = primaryName(summary);
+      const peers = name === null ? [] : summaries.filter((peer) => peer !== summary && primaryName(peer) === name);
+      let trait: string | null = null;
+      let traitGap = 0;
+      if (peers.length > 0) {
+        const contrast = (["style", "subject"] as const)
+          .flatMap((dimension) =>
+            tagNames[dimension]
+              .filter((tag) => tag !== name)
+              .map((tag) => ({
+                tag,
+                gap:
+                  summary.shares[dimension](tag) -
+                  peers.reduce((sum, peer) => sum + peer.shares[dimension](tag), 0) / peers.length,
+              })),
+          )
+          .sort((x, y) => y.gap - x.gap)[0];
+        if (contrast && contrast.gap > 0) {
+          trait = contrast.tag;
+          traitGap = contrast.gap;
+        }
+      }
+      nameByGroup.set(summary.group, { style: name, trait, traitGap, peers: peers.map((peer) => peer.group) });
+    }
     const inSmallGroups = [...members.values()].filter((people) => people.length < MIN_GROUP_SIZE).flat().length;
-    const styleByGroup = new Map(summaries.map((summary) => [summary.group, summary.style?.name ?? null]));
-    return { summaries, inSmallGroups, styleByGroup, members };
+    return { summaries, inSmallGroups, nameByGroup, members };
   }, [graph, pairs, data.nodes, data.captions]);
 
   /** Captions the summarized groups disagree on most: highest vs lowest like rate among members who saw it. */
@@ -476,14 +545,33 @@ export function LikeOverlapGraph({
     const groupIds = [...groupSizes.keys()].sort((a, b) => a - b);
     const clusterRadius = (group: number) => 14 * Math.sqrt(groupSizes.get(group) ?? 1) + 10;
     const circumference = groupIds.reduce((sum, group) => sum + 2 * clusterRadius(group) + 30, 0);
-    const ringRadius = groupIds.length > 1 ? Math.max(circumference / (2 * Math.PI), 80) : 0;
+    // The ring is an ellipse shaped like the panel (tall on phones, wide on desktops) with the same perimeter a
+    // circle would need, and groups are placed by distance along it, so spacing between neighbors is unchanged
+    // while the layout fills the panel and draws larger.
     const anchors = new Map<number, { x: number; y: number }>();
-    let travelled = 0;
-    for (const group of groupIds) {
-      const arc = 2 * clusterRadius(group) + 30;
-      const angle = ((travelled + arc / 2) / circumference) * 2 * Math.PI - Math.PI / 2;
-      anchors.set(group, { x: ringRadius * Math.cos(angle), y: ringRadius * Math.sin(angle) });
-      travelled += arc;
+    if (groupIds.length > 1) {
+      const perimeter = Math.max(circumference, 2 * Math.PI * 80);
+      const unitX = Math.sqrt(aspect);
+      const unitY = 1 / Math.sqrt(aspect);
+      const steps = 720;
+      const angleAt = (step: number) => (step / steps) * 2 * Math.PI - Math.PI / 2;
+      const cumulative = [0];
+      for (let step = 1; step <= steps; step += 1) {
+        const [a, b] = [angleAt(step - 1), angleAt(step)];
+        const length = Math.hypot(unitX * (Math.cos(b) - Math.cos(a)), unitY * (Math.sin(b) - Math.sin(a)));
+        cumulative.push((cumulative[step - 1] as number) + length);
+      }
+      const scale = perimeter / (cumulative[steps] as number);
+      let travelled = 0;
+      let step = 0;
+      for (const group of groupIds) {
+        const arc = 2 * clusterRadius(group) + 30;
+        const target = ((travelled + arc / 2) / circumference) * (cumulative[steps] as number);
+        while (step < steps && (cumulative[step + 1] as number) < target) step += 1;
+        const angle = angleAt(step);
+        anchors.set(group, { x: scale * unitX * Math.cos(angle), y: scale * unitY * Math.sin(angle) });
+        travelled += arc;
+      }
     }
     const anchorOf = (node: LayoutNode) => anchors.get(groupOfNode(node) ?? -1) ?? { x: 0, y: 0 };
 
@@ -503,7 +591,11 @@ export function LikeOverlapGraph({
         .force("groupX", forceX<LayoutNode>((node) => anchorOf(node).x).strength(0.25))
         .force("groupY", forceY<LayoutNode>((node) => anchorOf(node).y).strength(0.25));
     } else {
-      simulation.force("center", forceCenter(0, 0));
+      // Gentle pull toward the center, stronger along the panel's short side, so the blob matches its shape.
+      simulation
+        .force("center", forceCenter(0, 0))
+        .force("shapeX", forceX<LayoutNode>(0).strength(0.03 / aspect))
+        .force("shapeY", forceY<LayoutNode>(0).strength(0.03 * aspect));
     }
     simulation.stop().tick(LAYOUT_TICKS);
 
@@ -514,8 +606,10 @@ export function LikeOverlapGraph({
           if (members.length < MIN_GROUP_SIZE) return [];
           const xs = members.map((node) => node.x ?? 0);
           const top = Math.min(...members.map((node) => (node.y ?? 0) - radius(node.index)));
-          // Two lines (number, then humor style) sit above the group's topmost dot.
-          return [{ group, x: (Math.min(...xs) + Math.max(...xs)) / 2, y: top - 21 }];
+          // Up to three lines (number, humor style, distinguishing trait) sit above the group's topmost dot.
+          const name = groups.nameByGroup.get(group);
+          const extraLines = [name?.style, name?.trait].filter(Boolean).length;
+          return [{ group, x: (Math.min(...xs) + Math.max(...xs)) / 2, y: top - 8 - 13 * extraLines }];
         })
       : [];
 
@@ -526,16 +620,16 @@ export function LikeOverlapGraph({
     const width = Math.max(...xs, 0) + PADDING - minX;
     const height = Math.max(...ys, 0) + PADDING - minY;
     return { nodes, links, labels, low, high, viewBox: `${minX} ${minY} ${Math.max(width, 1)} ${Math.max(height, 1)}` };
-  }, [graph, mode, data.nodes, maxLiked, layoutMode]);
+  }, [graph, mode, data.nodes, maxLiked, layoutMode, aspect, groups.nameByGroup]);
 
   const edgeWidth = (value: number) =>
     layout.high === layout.low ? 2 : 0.6 + 4.4 * ((value - layout.low) / (layout.high - layout.low));
   const describePair = (pair: Pair) => `${pair.shared} shared, ${formatPercent(pair.similarity)} similar`;
-  /** "Group 2 · Wordplay" when the group leans toward a style, else "Group 2". */
+  /** "Group 2 · Wordplay", plus a second trait ("· Animals") when another group shares the style; else "Group 2". */
   const groupLabel = (group: number | undefined) => {
     if (group === undefined) return "no group";
-    const style = groups.styleByGroup.get(group);
-    return style ? `Group ${group + 1} · ${style}` : `Group ${group + 1}`;
+    const name = groups.nameByGroup.get(group);
+    return [`Group ${group + 1}`, name?.style, name?.trait].filter(Boolean).join(" · ");
   };
   const isDimmed = (node: number) =>
     selectedGroup !== null ? graph.groupOf.get(node) !== selectedGroup : focus !== null && focus !== node;
@@ -645,10 +739,13 @@ export function LikeOverlapGraph({
           : " Free: positions come only from the lines, so groups can overlap."}
       </p>
 
-      <div className="app-table-shell overflow-hidden rounded-xl">
+      {/* Below 40rem the drawing keeps a minimum width and scrolls sideways inside its panel instead of shrinking. */}
+      <p className="app-muted text-xs sm:hidden">Swipe sideways inside the panel to see the whole network.</p>
+      <div className="app-table-shell h-[32rem] overflow-x-auto overflow-y-hidden rounded-xl sm:h-[36rem]">
         <svg
+          ref={containerRef}
           viewBox={layout.viewBox}
-          className="block h-[36rem] w-full"
+          className="block h-full w-full min-w-[40rem]"
           role="img"
           aria-label="Network of participants linked to their closest matches by shared likes, colored by group. The group summaries and top pairs table below list the same data."
           onClick={resetSelection}
@@ -743,11 +840,13 @@ export function LikeOverlapGraph({
                 className="pointer-events-none select-none"
               >
                 <tspan x={label.x}>Group {label.group + 1}</tspan>
-                {groups.styleByGroup.get(label.group) ? (
-                  <tspan x={label.x} dy={13} fontSize={10} fontWeight={500}>
-                    {truncate(groups.styleByGroup.get(label.group) as string, MAX_LABEL_STYLE_CHARS)}
-                  </tspan>
-                ) : null}
+                {[groups.nameByGroup.get(label.group)?.style, groups.nameByGroup.get(label.group)?.trait]
+                  .filter((line): line is string => Boolean(line))
+                  .map((line) => (
+                    <tspan key={line} x={label.x} dy={13} fontSize={10} fontWeight={500}>
+                      {truncate(line, MAX_LABEL_STYLE_CHARS)}
+                    </tspan>
+                  ))}
               </text>
             ))}
           </g>
@@ -863,14 +962,33 @@ export function LikeOverlapGraph({
       <section className="space-y-2">
         <h3 className="text-base font-semibold">Groups</h3>
         <p className="app-muted text-xs">
-          Found automatically from the lines above (Louvain clustering), largest first. The eight largest get their own color; any
-          beyond that are gray. Favorites are captions liked by at least {formatPercent(MIN_GROUP_LIKE_SHARE)} of
-          the group, ranked by how much more the group liked them than everyone shown (group % vs everyone %).
-          Each group is named after the humor style it over-likes most, if one stands out by at least{" "}
-          {Math.round(MIN_STYLE_LIFT_FOR_NAME * 100)} pts. Strength compares average similarity inside the group with
-          similarity to everyone else (a random set of people scores about 1×): tight is {TIGHT_RATIO}× or more, loose
-          is under {LOOSE_RATIO}×, where the grouping may be mostly chance.
+          People with similar likes, found automatically and listed largest first. Click a group to highlight it and see
+          its own heatmap.
         </p>
+        <details className="app-muted text-xs">
+          <summary className="cursor-pointer font-medium text-foreground">How are groups calculated?</summary>
+          <ul className="mt-1 list-disc space-y-1 pl-5">
+            <li>
+              Groups are found from the lines in the network (Louvain clustering): people with many strong lines among
+              themselves end up together. The eight largest get their own color; any beyond that are gray.
+            </li>
+            <li>
+              <strong>Name:</strong> the humor style the group over-likes most, compared with everyone shown, if one
+              stands out by at least {Math.round(MIN_STYLE_LIFT_FOR_NAME * 100)} pts, otherwise the image subject it
+              over-likes most. When groups get the same name, each adds the humor style or subject it likes most
+              compared with the others of that name, to show what separates them.
+            </li>
+            <li>
+              <strong>Favorites:</strong> captions liked by at least {formatPercent(MIN_GROUP_LIKE_SHARE)} of the group,
+              ranked by how much more the group liked them than everyone shown (group % vs everyone %).
+            </li>
+            <li>
+              <strong>Strength:</strong> average similarity inside the group ÷ average similarity to everyone else (a
+              random set of people scores about 1×). Tight is {TIGHT_RATIO}× or more; loose is under {LOOSE_RATIO}×,
+              where the grouping may be mostly chance.
+            </li>
+          </ul>
+        </details>
         <ul className="grid gap-2 md:grid-cols-2">
           {groups.summaries.map((summary) => {
             const isSelected = selectedGroup === summary.group;
@@ -906,6 +1024,25 @@ export function LikeOverlapGraph({
                   ) : (
                     <span className="app-muted block">No humor style stands out for this group.</span>
                   )}
+                  {summary.subject ? (
+                    <span className="block">
+                      Images: mostly <strong>{summary.subject.name}</strong>{" "}
+                      <span className="app-muted">({formatPoints(summary.subject.lift)} share of their likes)</span>
+                    </span>
+                  ) : null}
+                  {groups.nameByGroup.get(summary.group)?.trait ? (
+                    <span className="block">
+                      Unlike{" "}
+                      {groups.nameByGroup
+                        .get(summary.group)
+                        ?.peers.map((peer) => `Group ${peer + 1}`)
+                        .join(" and ")}
+                      : more <strong>{groups.nameByGroup.get(summary.group)?.trait}</strong>{" "}
+                      <span className="app-muted">
+                        ({formatPoints(groups.nameByGroup.get(summary.group)?.traitGap ?? 0)} share of their likes)
+                      </span>
+                    </span>
+                  ) : null}
                   <span
                     className={`block text-xs ${summary.strength.level === "loose" ? "text-amber-700 dark:text-amber-400" : "app-muted"}`}
                   >
