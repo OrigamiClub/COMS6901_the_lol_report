@@ -757,3 +757,15 @@ html.dark .app-feature-button {
 html.dark .app-feature-button:hover {
   background: #04111d;
 }
+
+/* Diverging bars for "vs. group average" (Writing for Sidechat report): blue above, orange below. */
+:root {
+  --lift-up: #2a78d6;
+  --lift-down: #d95926;
+  --lift-track: rgba(82, 98, 119, 0.18);
+}
+html.dark {
+  --lift-up: #3987e5;
+  --lift-down: #e07040;
+  --lift-track: rgba(183, 200, 219, 0.18);
+}

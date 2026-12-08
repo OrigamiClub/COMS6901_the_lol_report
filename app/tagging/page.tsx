@@ -13,16 +13,17 @@ import {
   listUnfitNotes,
 } from "@/utils/meme-tagging/queries";
 import { MEME_TAG_DIMENSIONS } from "@/utils/meme-tagging/schema";
+import { scopeKey, scopeOfRun, STUDENT_VOTES_SCOPE_KEY, type TaggingScope } from "@/utils/meme-tagging/scope";
 import { createClient } from "@/utils/supabase/server";
 
 export const dynamic = "force-dynamic";
 
 type TaggingPageProps = {
-  searchParams: Promise<{ studyId?: string | string[] }>;
+  searchParams: Promise<{ studyId?: string | string[]; scope?: string | string[] }>;
 };
 
 export default async function TaggingPage({ searchParams }: TaggingPageProps) {
-  const { studyId: rawStudyId } = await searchParams;
+  const { studyId: rawStudyId, scope: rawScope } = await searchParams;
   const requestedStudyId = Number.parseInt(Array.isArray(rawStudyId) ? (rawStudyId[0] ?? "") : (rawStudyId ?? ""), 10);
   const supabase = await createClient();
   const [tags, studiesResult, runningRuns, runStatusByScope] = await Promise.all([
@@ -34,8 +35,12 @@ export default async function TaggingPage({ searchParams }: TaggingPageProps) {
   if (studiesResult.error) throw new Error(`Unable to load studies: ${studiesResult.error.message}`);
   const studies = studiesResult.data ?? [];
   const initialStudyId = studies.some((study) => study.id === requestedStudyId) ? requestedStudyId : null;
-  // The run panel always shows the latest run for the selected scope, never another study's run.
-  const latestRun = await getLatestRun(supabase, initialStudyId);
+  const initialScope: TaggingScope =
+    (Array.isArray(rawScope) ? rawScope[0] : rawScope) === STUDENT_VOTES_SCOPE_KEY
+      ? { kind: "student_votes" }
+      : { kind: "studies", studyId: initialStudyId };
+  // The run panel always shows the latest run for the selected scope, never another scope's run.
+  const latestRun = await getLatestRun(supabase, initialScope);
   const otherRunningRuns = runningRuns.filter((running) => running.id !== latestRun?.id);
   const [progress, notes] = latestRun
     ? await Promise.all([getRunProgress(supabase, latestRun.id), listUnfitNotes(supabase, latestRun.id)])
@@ -58,7 +63,7 @@ export default async function TaggingPage({ searchParams }: TaggingPageProps) {
               <p className="app-kicker text-xs font-semibold uppercase tracking-[0.24em]">Humor Study Stats</p>
               <h1 className="text-2xl font-semibold">AI Meme Tagging</h1>
             </div>
-            {initialStudyId !== null ? (
+            {initialScope.kind === "studies" && initialStudyId !== null ? (
               <StudyHeaderActions studyId={initialStudyId} current="tagging" />
             ) : (
               <Link href="/" className="app-button inline-flex rounded-lg px-3 py-2 text-sm font-medium transition">
@@ -69,7 +74,9 @@ export default async function TaggingPage({ searchParams }: TaggingPageProps) {
           <p className="app-muted text-sm">
             Tags study images by <strong>subject matter</strong> and study captions by <strong>humor style</strong>{" "}
             using <code>{getMemeTaggingModelName()}</code>. 1. Draft each taxonomy with AI. 2. Edit it and approve it.
-            3. Start a run, which tags every study meme against the approved tags.
+            3. Start a run, which tags every study meme against the approved tags. The &ldquo;Memes students voted
+            on&rdquo; scope tags the app memes that current and never undergrads voted on, which the Writing for
+            Sidechat report needs.
           </p>
           {!geminiConfigured ? (
             <p className="app-card rounded-lg px-3 py-2 text-sm">
@@ -93,13 +100,13 @@ export default async function TaggingPage({ searchParams }: TaggingPageProps) {
         </div>
 
         <TaggingRunProgress
-          key={initialStudyId ?? "all"}
+          key={scopeKey(initialScope)}
           runStatusByScope={runStatusByScope}
-          otherRunningRuns={otherRunningRuns.map(({ id, study_id }) => ({ id, study_id }))}
+          otherRunningRuns={otherRunningRuns.map((running) => ({ id: running.id, scope_key: scopeKey(scopeOfRun(running)) }))}
           aiEnabled={geminiConfigured}
           canStart={activeCounts.subject > 0 && activeCounts.humor_style > 0}
           studies={studies}
-          initialStudyId={initialStudyId}
+          initialScopeKey={scopeKey(initialScope)}
           run={
             latestRun
               ? {
@@ -107,7 +114,7 @@ export default async function TaggingPage({ searchParams }: TaggingPageProps) {
                   status: latestRun.status,
                   model_name: latestRun.model_name,
                   prompt_version: latestRun.prompt_version,
-                  study_id: latestRun.study_id,
+                  scope_key: scopeKey(scopeOfRun(latestRun)),
                   created_datetime_utc: latestRun.created_datetime_utc,
                   total: latestRun.image_ids.length,
                   done: progress?.done ?? 0,

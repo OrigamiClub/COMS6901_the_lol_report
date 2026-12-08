@@ -5,13 +5,20 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useTransition } from "react";
 
 import { cancelRunAction, startRunAction, tagNextBatchAction } from "@/app/tagging/actions";
+import {
+  ALL_STUDIES_SCOPE_KEY,
+  parseScopeKey,
+  scopeHref as scopeHrefOf,
+  scopeLabel as scopeLabelOf,
+  STUDENT_VOTES_SCOPE_KEY,
+} from "@/utils/meme-tagging/scope";
 
 type RunSummary = {
   id: number;
   status: string;
   model_name: string;
   prompt_version: string;
-  study_id: number | null;
+  scope_key: string;
   created_datetime_utc: string;
   total: number;
   done: number;
@@ -38,14 +45,14 @@ type TaggingRunProgressProps = {
   aiEnabled: boolean;
   canStart: boolean;
   studies: StudyOption[];
-  /** Pre-selects this study in the run scope picker (from `/tagging?studyId=`). */
-  initialStudyId: number | null;
-  /** Latest run for the selected scope (that study, or all studies). */
+  /** Pre-selected scope key (from `/tagging?studyId=` or `?scope=student-votes`). */
+  initialScopeKey: string;
+  /** Latest run for the selected scope. */
   run: RunSummary | null;
   notes: RunNote[];
   /** Runs still in progress for other scopes. */
-  otherRunningRuns: { id: number; study_id: number | null }[];
-  /** Latest run per scope, keyed by study id or `all`, for the picker's status labels. */
+  otherRunningRuns: { id: number; scope_key: string }[];
+  /** Latest run per scope key, for the picker's status labels. */
   runStatusByScope: Record<string, { run_id: number; status: string }>;
 };
 
@@ -60,8 +67,8 @@ const describeScopeStatus = (latest: { run_id: number; status: string } | undefi
   return `${latest.status} (run #${latest.run_id})`;
 };
 
-const scopeLabel = (studyId: number | null) => (studyId === null ? "all studies" : `study #${studyId}`);
-const scopeHref = (studyId: number | null) => (studyId === null ? "/tagging" : `/tagging?studyId=${studyId}`);
+const scopeLabel = (key: string) => scopeLabelOf(parseScopeKey(key));
+const scopeHref = (key: string) => scopeHrefOf(parseScopeKey(key));
 
 type LiveProgress = Pick<RunSummary, "done" | "errored" | "captions_done" | "total">;
 
@@ -69,7 +76,7 @@ export function TaggingRunProgress({
   aiEnabled,
   canStart,
   studies,
-  initialStudyId,
+  initialScopeKey,
   run,
   notes,
   otherRunningRuns,
@@ -81,8 +88,7 @@ export function TaggingRunProgress({
   const [live, setLive] = useState<LiveProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const stopRequested = useRef(false);
-  const [scope, setScope] = useState<string>(initialStudyId === null ? "all" : initialStudyId.toString());
-  const selectedStudyId = scope === "all" ? null : Number.parseInt(scope, 10);
+  const [scope, setScope] = useState<string>(initialScopeKey);
 
   // While a run loops in this tab, warn before closing/reloading the tab or following an in-app link.
   useEffect(() => {
@@ -118,7 +124,7 @@ export function TaggingRunProgress({
   /** Switching scope reloads the page so the panel shows that scope's own latest run. */
   const changeScope = (value: string) => {
     setScope(value);
-    router.replace(scopeHref(value === "all" ? null : Number.parseInt(value, 10)), { scroll: false });
+    router.replace(scopeHref(value), { scroll: false });
   };
 
   const progress: LiveProgress | null = live ?? (run ? { done: run.done, errored: run.errored, captions_done: run.captions_done, total: run.total } : null);
@@ -153,7 +159,7 @@ export function TaggingRunProgress({
   const handleStart = () => {
     setError(null);
     startTransition(async () => {
-      const result = await startRunAction(selectedStudyId);
+      const result = await startRunAction(scope);
       if (!result.ok) {
         setError(result.error);
         return;
@@ -178,14 +184,14 @@ export function TaggingRunProgress({
     <section className="app-card space-y-4 rounded-xl p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold">Tagging run · {scopeLabel(selectedStudyId)}</h2>
+          <h2 className="text-lg font-semibold">Tagging run · {scopeLabel(scope)}</h2>
           {run ? (
             <p className="app-muted text-xs">
-              Latest run for {scopeLabel(run.study_id)}: #{run.id} · {run.status} · {run.model_name} ·{" "}
+              Latest run for {scopeLabel(run.scope_key)}: #{run.id} · {run.status} · {run.model_name} ·{" "}
               {run.prompt_version} · started {new Date(run.created_datetime_utc).toLocaleString()}
             </p>
           ) : (
-            <p className="app-muted text-xs">No runs for {scopeLabel(selectedStudyId)} yet.</p>
+            <p className="app-muted text-xs">No runs for {scopeLabel(scope)} yet.</p>
           )}
         </div>
         <div className="flex flex-wrap gap-2">
@@ -233,7 +239,7 @@ export function TaggingRunProgress({
             </button>
           ) : null}
           <label className="sr-only" htmlFor="tagging-run-scope">
-            Studies to tag
+            Memes to tag
           </label>
           <select
             id="tagging-run-scope"
@@ -242,7 +248,12 @@ export function TaggingRunProgress({
             disabled={isPending || isLooping}
             className="app-input h-9 max-w-80 rounded-md px-2 text-sm outline-none"
           >
-            <option value="all">All studies · {describeScopeStatus(runStatusByScope.all)}</option>
+            <option value={STUDENT_VOTES_SCOPE_KEY}>
+              Memes students voted on · {describeScopeStatus(runStatusByScope[STUDENT_VOTES_SCOPE_KEY])}
+            </option>
+            <option value={ALL_STUDIES_SCOPE_KEY}>
+              All studies · {describeScopeStatus(runStatusByScope[ALL_STUDIES_SCOPE_KEY])}
+            </option>
             {studies.map((study) => (
               <option key={study.id} value={study.id}>
                 #{study.id} {study.slug ?? ""} · {describeScopeStatus(runStatusByScope[study.id.toString()])}
@@ -256,7 +267,7 @@ export function TaggingRunProgress({
             title={canStart ? undefined : "Approve at least one tag in each taxonomy first."}
             className="app-button rounded-md px-3 py-1.5 text-sm disabled:cursor-not-allowed disabled:opacity-60"
           >
-            {run ? `Start new run for ${scopeLabel(selectedStudyId)}` : `Start run for ${scopeLabel(selectedStudyId)}`}
+            {run ? `Start new run for ${scopeLabel(scope)}` : `Start run for ${scopeLabel(scope)}`}
           </button>
         </div>
       </div>
@@ -274,8 +285,8 @@ export function TaggingRunProgress({
           {otherRunningRuns.map((other, index) => (
             <span key={other.id}>
               {index > 0 ? ", " : ""}
-              <Link href={scopeHref(other.study_id)} className="underline">
-                run #{other.id} ({scopeLabel(other.study_id)})
+              <Link href={scopeHref(other.scope_key)} className="underline">
+                run #{other.id} ({scopeLabel(other.scope_key)})
               </Link>
             </span>
           ))}
@@ -298,7 +309,7 @@ export function TaggingRunProgress({
             />
           </div>
           <p className="text-sm">
-            {scopeLabel(selectedStudyId)}: {progress.done} / {progress.total} images ({percent}%) · {progress.captions_done} captions tagged
+            {scopeLabel(scope)}: {progress.done} / {progress.total} images ({percent}%) · {progress.captions_done} captions tagged
             {progress.errored > 0 ? ` · ${progress.errored} failed` : ""}
             {run && run.unfit > 0 ? ` · ${run.unfit} with "no tag fit" notes` : ""}
             {isLooping ? " · working…" : ""}

@@ -16,6 +16,8 @@ import {
   type TaxonomySnapshot,
 } from "@/utils/meme-tagging/queries";
 import { normalizeAssignments, type TagAssignment } from "@/utils/meme-tagging/schema";
+import { scopeOfRun } from "@/utils/meme-tagging/scope";
+import { fetchStudentGroups } from "@/utils/student-audience/labels";
 
 type Client = SupabaseClient<Database>;
 
@@ -164,10 +166,13 @@ export const tagNextBatchForRun = async (
   ]);
 
   const pending = await getPendingImageIds(supabase, run, IMAGES_PER_BATCH, retryErrors);
+  const scope = scopeOfRun(run);
+  const studentIds =
+    scope.kind === "student_votes" && pending.length > 0 ? new Set((await fetchStudentGroups(supabase)).keys()) : new Set<string>();
 
   const outcomes = await mapWithConcurrency(pending, IMAGE_CONCURRENCY, async (imageId) => {
     try {
-      const item = await getImageWorkItem(supabase, imageId, run.study_id);
+      const item = await getImageWorkItem(supabase, imageId, scope, studentIds);
       if (!item) {
         await recordItem(supabase, run.id, imageId, { status: "error", error_message: "Image not found or has no URL." });
         return false;

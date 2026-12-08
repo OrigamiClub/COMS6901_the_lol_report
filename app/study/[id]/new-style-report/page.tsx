@@ -16,6 +16,7 @@ import {
 import type { Database, Tables } from "@/src/types/supabase";
 import { formatDurationFromMinutes } from "@/utils/format-duration";
 import { getStudyPrimaryTags, type StudyPrimaryTags } from "@/utils/meme-tagging/report";
+import { fetchStudentGroups, type StudentGroup } from "@/utils/student-audience/labels";
 import { createClient } from "@/utils/supabase/server";
 
 const NEW_STYLE_MIN_STUDY_ID = 7;
@@ -659,6 +660,7 @@ const buildNewStyleReport = ({
   captionsById,
   imagesById,
   profilesById,
+  studentGroups,
 }: {
   study: StudySummary;
   mappings: StudyCaptionMappingRow[];
@@ -667,6 +669,8 @@ const buildNewStyleReport = ({
   captionsById: Map<string, CaptionSummary>;
   imagesById: Map<string, ImageSummary>;
   profilesById: Map<string, ProfileSummary>;
+  /** Current undergrad / never undergrad, from the demographic question. */
+  studentGroups: Map<string, StudentGroup>;
 }): NewStyleReport => {
   const userAccumulators = new Map<string, UserAccumulator>();
   const captionAccumulators = new Map<number, CaptionAccumulator>(
@@ -802,6 +806,7 @@ const buildNewStyleReport = ({
       label: row.user_label,
       liked: row.captions_liked,
       seen: row.captions_seen,
+      student: studentGroups.get(row.profile_id) ?? null,
       liked_captions: [],
       seen_captions: [],
     });
@@ -975,10 +980,11 @@ export default async function NewStyleReportPage({
       ...voteRows.map((row) => row.profile_id),
     ]),
   ];
-  const [profilesById, imagesById, primaryTags] = await Promise.all([
+  const [profilesById, imagesById, primaryTags, studentGroups] = await Promise.all([
     getProfilesById(supabase, profileIds),
     getImagesById(supabase, imageIds),
     getStudyPrimaryTags(supabase, requestedStudyId, captionIds, imageIds),
+    fetchStudentGroups(supabase),
   ]);
   const report = buildNewStyleReport({
     study: selectedStudy,
@@ -988,6 +994,7 @@ export default async function NewStyleReportPage({
     captionsById,
     imagesById,
     profilesById,
+    studentGroups,
   });
   const tagHeatmap = primaryTags ? buildTagHeatmap(report.caption_rows, captionsById, primaryTags) : null;
   const thresholdUserRows = report.user_rows.filter(
@@ -1165,6 +1172,7 @@ export default async function NewStyleReportPage({
           </div>
           {report.like_graph.nodes.length > 1 ? (
             <LikeOverlapGraph
+              studyId={requestedStudyId}
               data={{
                 ...report.like_graph,
                 captions: report.like_graph.captions.map((caption) => {

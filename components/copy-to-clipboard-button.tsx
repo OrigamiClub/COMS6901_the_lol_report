@@ -4,9 +4,15 @@ import { useState } from "react";
 
 type CopyToClipboardButtonProps = {
   text: string;
+  label?: string;
+  className?: string;
 };
 
-export function CopyToClipboardButton({ text }: CopyToClipboardButtonProps) {
+export function CopyToClipboardButton({
+  text,
+  label: idleLabel = "Copy to Clipboard",
+  className = "app-button rounded-md px-3 py-1.5 text-xs font-medium transition",
+}: CopyToClipboardButtonProps) {
   const [status, setStatus] = useState<"idle" | "copied" | "error">("idle");
 
   const handleCopy = async () => {
@@ -31,15 +37,15 @@ export function CopyToClipboardButton({ text }: CopyToClipboardButtonProps) {
       ? "Copied"
       : status === "error"
         ? "Copy failed"
-        : "Copy to Clipboard";
+        : idleLabel;
 
   return (
     <button
       type="button"
       onClick={handleCopy}
-      className="app-button rounded-md px-3 py-1.5 text-xs font-medium transition"
+      className={className}
     >
-      {label}
+      <span aria-live="polite">{label}</span>
     </button>
   );
 }

@@ -19,11 +19,20 @@ import {
   type HeatmapMeme,
   type HeatmapTag,
 } from "@/components/humor-tag-heatmap";
+import { CopyToClipboardButton } from "@/components/copy-to-clipboard-button";
 import { louvain } from "@/utils/like-graph/louvain";
 
 export type LikeGraphData = {
   /** Participants who liked at least one caption. */
-  nodes: { label: string; liked: number; seen: number; liked_captions: number[]; seen_captions: number[] }[];
+  nodes: {
+    label: string;
+    liked: number;
+    seen: number;
+    /** Answer to the undergraduate demographic question; null when unanswered or a former undergrad. */
+    student: "undergrad" | "grad" | null;
+    liked_captions: number[];
+    seen_captions: number[];
+  }[];
   /** [node index, node index, captions both liked]. */
   edges: [number, number, number][];
   /** Captions seen by at least one participant; `liked_captions` and `seen_captions` index into this. */
@@ -70,6 +79,8 @@ const MIN_GROUP_SIZE = 3;
  */
 const GROUP_COLOR_COUNT = 8;
 const TOP_GROUP_CAPTIONS = 3;
+/** Groups shown in full, ranked by payoff; the rest sit under "More groups". */
+const FEATURED_GROUPS = 3;
 /** A caption must be liked by at least this share of a group to count as a group favorite. */
 const MIN_GROUP_LIKE_SHARE = 0.3;
 /** A group is named after a humor style only if that style's share of its likes is at least this much above everyone's. */
@@ -186,9 +197,12 @@ const countAmong = (members: Set<number>, likers: number[], viewers: number[]) =
 export function LikeOverlapGraph({
   data,
   heatmapAxes = null,
+  studyId = null,
 }: {
   data: LikeGraphData;
   heatmapAxes?: LikeGraphHeatmapAxes | null;
+  /** Named in the copied groups brief. */
+  studyId?: number | null;
 }) {
   const maxLiked = Math.max(1, ...data.nodes.map((node) => node.liked));
   const [mode, setMode] = useState<EdgeMode>("similarity");
@@ -378,13 +392,24 @@ export function LikeOverlapGraph({
           .sort((x, y) => y.group - y.overall - (x.group - x.overall))
           .slice(0, TOP_GROUP_CAPTIONS);
         const styles = leanings(people, "style");
+        const subjects = leanings(people, "subject");
+        const totalLikes = people.reduce((sum, person) => sum + (data.nodes[person]?.liked ?? 0), 0);
+        // Payoff: how many more of this group's likes went to its leaning (style, else subject) than if the
+        // group liked it at everyone's share. Big, active groups with a strong leaning score highest.
+        const leaning = styles[0] ?? subjects[0] ?? null;
+        const labeled = people.filter((person) => data.nodes[person]?.student);
         return {
           group,
           people,
-          averageLikes: people.reduce((sum, person) => sum + (data.nodes[person]?.liked ?? 0), 0) / people.length,
+          averageLikes: totalLikes / people.length,
+          payoff: leaning ? { name: leaning.name, likes: totalLikes * leaning.lift } : null,
+          students: {
+            labeled: labeled.length,
+            undergrads: labeled.filter((person) => data.nodes[person]?.student === "undergrad").length,
+          },
           favorites,
           style: styles[0] ?? null,
-          subject: leanings(people, "subject")[0] ?? null,
+          subject: subjects[0] ?? null,
           shares: { style: tagShare(people, "style"), subject: tagShare(people, "subject") },
           strength: strengthOf(people),
         };
@@ -425,7 +450,18 @@ export function LikeOverlapGraph({
       nameByGroup.set(summary.group, { style: name, trait, traitGap, peers: peers.map((peer) => peer.group) });
     }
     const inSmallGroups = [...members.values()].filter((people) => people.length < MIN_GROUP_SIZE).flat().length;
-    return { summaries, inSmallGroups, nameByGroup, members };
+    // Best groups to write for first: loose groups (possibly chance) last, then by payoff.
+    const ranked = [...summaries].sort(
+      (x, y) =>
+        Number(x.strength.level === "loose") - Number(y.strength.level === "loose") ||
+        (y.payoff?.likes ?? 0) - (x.payoff?.likes ?? 0),
+    );
+    const everyoneLabeled = graph.nodeIndexes.filter((person) => data.nodes[person]?.student);
+    const students = {
+      labeled: everyoneLabeled.length,
+      undergrads: everyoneLabeled.filter((person) => data.nodes[person]?.student === "undergrad").length,
+    };
+    return { summaries, ranked, inSmallGroups, nameByGroup, members, students };
   }, [graph, pairs, data.nodes, data.captions]);
 
   /** Captions the summarized groups disagree on most: highest vs lowest like rate among members who saw it. */
@@ -674,6 +710,170 @@ export function LikeOverlapGraph({
     const name = groups.nameByGroup.get(group);
     return [`Group ${group + 1}`, name?.style, name?.trait].filter(Boolean).join(" · ");
   };
+  type GroupSummary = (typeof groups.summaries)[number];
+  /** Plain-text summary of the groups as shown (current filters), for pasting into a chatbot while drafting memes. */
+  const buildGroupsBrief = () => {
+    const shownPeople = graph.nodeIndexes.length;
+    const memeLine = (row: GroupSummary["favorites"][number]) => {
+      const description = row.caption.image_description?.replace(/\s+/g, " ").trim();
+      const image = description ? `[Image: ${description}] ` : "";
+      const tags = [row.caption.style, row.caption.subject].filter(Boolean).join(" / ");
+      return `    - ${image}Caption: "${row.caption.text}" (group ${formatPercent(row.group)} liked vs everyone ${formatPercent(row.overall)}${tags ? `; ${tags}` : ""})`;
+    };
+    const groupLines = groups.ranked.flatMap((summary, rank) => {
+      const name = groups.nameByGroup.get(summary.group);
+      const lines = [
+        `${rank + 1}. ${groupLabel(summary.group)}: ${summary.people.length} people, ${summary.averageLikes.toFixed(1)} likes on average, ${STRENGTH_TEXT[summary.strength.level].toLowerCase()}.`,
+      ];
+      if (summary.students.labeled > 0) {
+        lines.push(`   Current undergrads: ${summary.students.undergrads} of ${summary.students.labeled} who answered.`);
+      }
+      if (summary.payoff) {
+        lines.push(
+          `   Write ${summary.payoff.name}: about ${Math.round(summary.payoff.likes)} more of their likes went to it than if they liked it like everyone else.`,
+        );
+      }
+      if (summary.style) lines.push(`   Humor style they over-like most: ${summary.style.name} (${formatPoints(summary.style.lift)} share of likes).`);
+      if (summary.subject) lines.push(`   Image subject they over-like most: ${summary.subject.name} (${formatPoints(summary.subject.lift)} share of likes).`);
+      if (name?.trait) lines.push(`   Compared with other ${name.style} groups, they like ${name.trait} more.`);
+      if (summary.favorites.length > 0) {
+        lines.push("   Favorite memes:", ...summary.favorites.map(memeLine));
+      }
+      return [...lines, ""];
+    });
+    return [
+      `Meme taste groups${studyId === null ? "" : ` from Humor Project study #${studyId}`} (for writing Columbia Sidechat memes)`,
+      "",
+      `Data: ${shownPeople} participants, grouped by which memes (image + caption) they liked in common.${
+        groups.students.labeled > 0
+          ? ` ${groups.students.undergrads} of the ${groups.students.labeled} who answered the demographic question are current Columbia undergrads (Sidechat's main audience).`
+          : ""
+      } Humor styles and image subjects are AI-assigned tags. "Share of likes" differences are percentage points versus everyone shown. Groups are listed best to write for first: big groups whose likes lean hardest toward one style or subject. Loose groups may be mostly chance.`,
+      "",
+      ...groupLines,
+      "Task: Use these groups to write or improve meme captions for Columbia's Sidechat. Aim at the groups with the most current undergrads and the biggest payoff, borrow what their favorite memes do, and say which group each suggestion targets.",
+    ].join("\n");
+  };
+  /** Group card: a region with a heading and a Highlight toggle (clicking the card is a mouse shortcut). */
+  const renderGroupCard = (summary: GroupSummary, compact: boolean) => {
+    const isSelected = selectedGroup === summary.group;
+    const undergradShare =
+      summary.students.labeled > 0
+        ? `${summary.students.undergrads} of ${summary.students.labeled} who answered are current undergrads`
+        : null;
+    return (
+      <article
+        aria-labelledby={`group-card-${summary.group}`}
+        onClick={() => toggleGroup(summary.group)}
+        className={`app-card h-full cursor-pointer space-y-1 rounded-lg p-3 text-sm ${
+          isSelected ? "outline outline-2 outline-[var(--foreground)]" : ""
+        }`}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <h4 id={`group-card-${summary.group}`} className="flex flex-wrap items-center gap-2 font-semibold">
+            <span
+              aria-hidden="true"
+              className="inline-block h-3 w-3 rounded-full"
+              style={{ background: groupColor(summary.group) }}
+            />
+            {groupLabel(summary.group)}
+          </h4>
+          <button
+            type="button"
+            aria-pressed={isSelected}
+            aria-label={`Highlight ${groupLabel(summary.group)}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              toggleGroup(summary.group);
+            }}
+            className="app-button shrink-0 rounded-md px-2 py-0.5 text-xs"
+          >
+            {isSelected ? "Highlighted" : "Highlight"}
+          </button>
+        </div>
+        <span className="app-muted block text-xs">
+          {summary.people.length} people · {summary.averageLikes.toFixed(1)} likes on average ·{" "}
+          <span className={summary.strength.level === "loose" ? "text-amber-700 dark:text-amber-400" : undefined}>
+            {STRENGTH_TEXT[summary.strength.level]}
+          </span>
+        </span>
+        {undergradShare ? <span className="app-muted block text-xs">{undergradShare}</span> : null}
+        {summary.payoff ? (
+          <span className="block">
+            Write <strong>{summary.payoff.name}</strong>: about {Math.round(summary.payoff.likes)} more of their likes
+            went to it than if they liked it like everyone else
+          </span>
+        ) : (
+          <span className="app-muted block">No humor style or image subject stands out for this group.</span>
+        )}
+        {!compact && summary.style && summary.subject && summary.payoff?.name === summary.style.name ? (
+          <span className="block">
+            Images: mostly <strong>{summary.subject.name}</strong>{" "}
+            <span className="app-muted">({formatPoints(summary.subject.lift)} share of their likes)</span>
+          </span>
+        ) : null}
+        {!compact && summary.favorites.length > 0 ? (
+          <span className="grid grid-cols-2 items-start gap-2 pt-1 sm:grid-cols-3">
+            {summary.favorites.map((favorite) => (
+              <span key={favorite.caption.caption_id} className="block min-w-0">
+                {favorite.caption.image_url ? (
+                  <span className="flex h-28 items-center justify-center rounded-md bg-white/40 p-1 dark:bg-slate-950/20">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={favorite.caption.image_url}
+                      alt={favorite.caption.image_description ?? favorite.caption.text}
+                      loading="lazy"
+                      decoding="async"
+                      className="max-h-full max-w-full object-contain"
+                    />
+                  </span>
+                ) : null}
+                <span className="block text-xs leading-snug break-words">{favorite.caption.text}</span>
+                <span className="app-muted mt-0.5 block text-xs tabular-nums">
+                  {formatPercent(favorite.group)} of group vs {formatPercent(favorite.overall)} of everyone
+                </span>
+              </span>
+            ))}
+          </span>
+        ) : null}
+        {!compact ? (
+          <details className="app-muted text-xs" onClick={(event) => event.stopPropagation()}>
+            <summary className="cursor-pointer">More about this group</summary>
+            <ul className="mt-1 list-disc space-y-0.5 pl-4">
+              {summary.style ? (
+                <li>
+                  Humor style: {summary.style.name} ({formatPoints(summary.style.lift)} share of their likes)
+                </li>
+              ) : null}
+              {summary.subject ? (
+                <li>
+                  Image subject: {summary.subject.name} ({formatPoints(summary.subject.lift)} share of their likes)
+                </li>
+              ) : null}
+              {groups.nameByGroup.get(summary.group)?.trait ? (
+                <li>
+                  Unlike{" "}
+                  {groups.nameByGroup
+                    .get(summary.group)
+                    ?.peers.map((peer) => `Group ${peer + 1}`)
+                    .join(" and ")}
+                  : more {groups.nameByGroup.get(summary.group)?.trait} (
+                  {formatPoints(groups.nameByGroup.get(summary.group)?.traitGap ?? 0)} share of their likes)
+                </li>
+              ) : null}
+              <li>
+                {summary.strength.ratio !== null
+                  ? `Members are ${summary.strength.ratio.toFixed(1)}× as alike with each other as with everyone else (${formatPercent(summary.strength.within)} vs ${formatPercent(summary.strength.across)} average similarity)`
+                  : "No overlap with anyone outside the group"}
+              </li>
+              {summary.favorites.length === 0 ? <li>No caption stands out for this group.</li> : null}
+            </ul>
+          </details>
+        ) : null}
+      </article>
+    );
+  };
+
   const isDimmed = (node: number) =>
     selectedGroup !== null ? graph.groupOf.get(node) !== selectedGroup : focus !== null && focus !== node;
 
@@ -1131,10 +1331,23 @@ export function LikeOverlapGraph({
       ) : null}
 
       <section id="participant-groups" className="scroll-mt-6 space-y-2">
-        <h3 className="text-base font-semibold">Groups</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-base font-semibold">Groups</h3>
+          {groups.ranked.length > 0 ? (
+            <CopyToClipboardButton
+              text={buildGroupsBrief()}
+              label="Copy groups for a chatbot"
+              className="app-button app-button-primary rounded-md px-3 py-1.5 text-xs font-medium transition"
+            />
+          ) : null}
+        </div>
         <p className="app-muted text-xs">
-          People with similar likes, found automatically and listed largest first. Click a group to highlight it and see
-          its own heatmap.
+          People with similar likes, found automatically. The best groups to write for come first: those whose likes
+          lean hardest toward one humor style or subject, weighted by how many likes they give. Click a group to
+          highlight it and see its own heatmap.
+          {groups.students.labeled > 0
+            ? ` ${groups.students.undergrads} of the ${groups.students.labeled} people shown who answered the demographic question are current undergrads (Sidechat's main audience).`
+            : ""}
         </p>
         <details className="app-muted text-xs">
           <summary className="cursor-pointer font-medium text-foreground">How are groups calculated?</summary>
@@ -1154,116 +1367,38 @@ export function LikeOverlapGraph({
               ranked by how much more the group liked them than everyone shown (group % vs everyone %).
             </li>
             <li>
+              <strong>Order (payoff):</strong> each group&apos;s total likes × how much bigger its leaning style (or
+              subject) is as a share of its likes than as a share of everyone&apos;s, i.e. roughly how many extra likes
+              that style earned from the group. Loose groups are listed last.
+            </li>
+            <li>
+              <strong>Undergrads:</strong> members who answered &ldquo;current undergraduate&rdquo; to the demographic
+              question, out of members who answered current or never undergraduate.
+            </li>
+            <li>
               <strong>Strength:</strong> average similarity inside the group ÷ average similarity to everyone else (a
               random set of people scores about 1×). Tight is {TIGHT_RATIO}× or more; loose is under {LOOSE_RATIO}×,
               where the grouping may be mostly chance.
             </li>
           </ul>
         </details>
-        <ul className="grid gap-2 md:grid-cols-2">
-          {groups.summaries.map((summary) => {
-            const isSelected = selectedGroup === summary.group;
-            return (
-              <li key={summary.group}>
-                {/* The card is a plain region; its Highlight button is the control (clicking the card is a mouse shortcut). */}
-                <article
-                  aria-labelledby={`group-card-${summary.group}`}
-                  onClick={() => toggleGroup(summary.group)}
-                  className={`app-card h-full cursor-pointer space-y-1 rounded-lg p-3 text-sm ${
-                    isSelected ? "outline outline-2 outline-[var(--foreground)]" : ""
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <h4 id={`group-card-${summary.group}`} className="flex flex-wrap items-center gap-2 font-semibold">
-                      <span
-                        aria-hidden="true"
-                        className="inline-block h-3 w-3 rounded-full"
-                        style={{ background: groupColor(summary.group) }}
-                      />
-                      {groupLabel(summary.group)}
-                    </h4>
-                    <button
-                      type="button"
-                      aria-pressed={isSelected}
-                      aria-label={`Highlight ${groupLabel(summary.group)}`}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        toggleGroup(summary.group);
-                      }}
-                      className="app-button shrink-0 rounded-md px-2 py-0.5 text-xs"
-                    >
-                      {isSelected ? "Highlighted" : "Highlight"}
-                    </button>
-                  </div>
-                  <span className="app-muted block text-xs">
-                    {summary.people.length} people · {summary.averageLikes.toFixed(1)} likes on average
-                  </span>
-                  {summary.style ? (
-                    <span className="block">
-                      Leans toward <strong>{summary.style.name}</strong>{" "}
-                      <span className="app-muted">({formatPoints(summary.style.lift)} share of their likes)</span>
-                    </span>
-                  ) : (
-                    <span className="app-muted block">No humor style stands out for this group.</span>
-                  )}
-                  {summary.subject ? (
-                    <span className="block">
-                      Images: mostly <strong>{summary.subject.name}</strong>{" "}
-                      <span className="app-muted">({formatPoints(summary.subject.lift)} share of their likes)</span>
-                    </span>
-                  ) : null}
-                  {groups.nameByGroup.get(summary.group)?.trait ? (
-                    <span className="block">
-                      Unlike{" "}
-                      {groups.nameByGroup
-                        .get(summary.group)
-                        ?.peers.map((peer) => `Group ${peer + 1}`)
-                        .join(" and ")}
-                      : more <strong>{groups.nameByGroup.get(summary.group)?.trait}</strong>{" "}
-                      <span className="app-muted">
-                        ({formatPoints(groups.nameByGroup.get(summary.group)?.traitGap ?? 0)} share of their likes)
-                      </span>
-                    </span>
-                  ) : null}
-                  <span
-                    className={`block text-xs ${summary.strength.level === "loose" ? "text-amber-700 dark:text-amber-400" : "app-muted"}`}
-                  >
-                    <strong className="font-semibold">{STRENGTH_TEXT[summary.strength.level]}</strong>
-                    {summary.strength.ratio !== null
-                      ? ` · members are ${summary.strength.ratio.toFixed(1)}× as alike with each other as with everyone else (${formatPercent(summary.strength.within)} vs ${formatPercent(summary.strength.across)} average similarity)`
-                      : " · no overlap with anyone outside the group"}
-                  </span>
-                  {summary.favorites.length > 0 ? (
-                    <span className="grid grid-cols-2 items-start gap-2 pt-1 sm:grid-cols-3">
-                      {summary.favorites.map((favorite) => (
-                        <span key={favorite.caption.caption_id} className="block min-w-0">
-                          {favorite.caption.image_url ? (
-                            <span className="flex h-28 items-center justify-center rounded-md bg-white/40 p-1 dark:bg-slate-950/20">
-                              {/* eslint-disable-next-line @next/next/no-img-element */}
-                              <img
-                                src={favorite.caption.image_url}
-                                alt={favorite.caption.image_description ?? favorite.caption.text}
-                                loading="lazy"
-                                decoding="async"
-                                className="max-h-full max-w-full object-contain"
-                              />
-                            </span>
-                          ) : null}
-                          <span className="block text-xs leading-snug break-words">{favorite.caption.text}</span>
-                          <span className="app-muted mt-0.5 block text-xs tabular-nums">
-                            {formatPercent(favorite.group)} of group vs {formatPercent(favorite.overall)} of everyone
-                          </span>
-                        </span>
-                      ))}
-                    </span>
-                  ) : (
-                    <span className="app-muted block">No caption stands out for this group.</span>
-                  )}
-                </article>
-              </li>
-            );
-          })}
+        <ul className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+          {groups.ranked.slice(0, FEATURED_GROUPS).map((summary) => (
+            <li key={summary.group}>{renderGroupCard(summary, false)}</li>
+          ))}
         </ul>
+        {groups.ranked.length > FEATURED_GROUPS ? (
+          <details className="text-sm">
+            <summary className="cursor-pointer font-medium">
+              {groups.ranked.length - FEATURED_GROUPS} more groups
+            </summary>
+            <ul className="mt-2 grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+              {groups.ranked.slice(FEATURED_GROUPS).map((summary) => (
+                <li key={summary.group}>{renderGroupCard(summary, true)}</li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
         {groups.inSmallGroups > 0 ? (
           <p className="app-muted text-xs">
             {groups.inSmallGroups} people are in groups smaller than {MIN_GROUP_SIZE} and aren&apos;t summarized.
@@ -1296,8 +1431,10 @@ export function LikeOverlapGraph({
       ) : null}
 
       {groups.summaries.length > 1 ? (
-        <section id="group-disagreements" className="scroll-mt-6 space-y-2">
-          <h3 className="text-base font-semibold">Where groups disagree</h3>
+        <details id="group-disagreements" className="scroll-mt-6 space-y-2">
+          <summary className="cursor-pointer text-base font-semibold">
+            Where groups disagree ({disagreements.length})
+          </summary>
           <p className="app-muted text-xs">
             Captions with the biggest gap between the group that liked them most and the group that liked them least,
             among members who saw them (at least {MIN_VIEWERS_TO_COMPARE} per group). Some gap is expected, since groups
@@ -1349,7 +1486,7 @@ export function LikeOverlapGraph({
               </li>
             ))}
           </ul>
-        </section>
+        </details>
       ) : null}
 
       <details className="text-sm">

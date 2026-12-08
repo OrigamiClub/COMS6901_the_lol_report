@@ -5,13 +5,14 @@ import { revalidatePath } from "next/cache";
 import { draftTaxonomyWithGemini, getMemeTaggingModelName } from "@/utils/meme-tagging/gemini";
 import { PROMPT_VERSION } from "@/utils/meme-tagging/prompts";
 import {
-  fetchStudyImageIds,
+  fetchScopeImageIds,
   getActiveTaxonomy,
   getCommonUseCategoryNames,
   getDraftSample,
   getLlmModelId,
 } from "@/utils/meme-tagging/queries";
 import { tagNextBatchForRun, type BatchResult } from "@/utils/meme-tagging/run";
+import { parseScopeKey, scopeLabel } from "@/utils/meme-tagging/scope";
 import { isMemeTagDimension, SLUG_PATTERN, toSlug, type MemeTagDimension } from "@/utils/meme-tagging/schema";
 import { createClient } from "@/utils/supabase/server";
 import { isSuperadminProfile, SUPERADMIN_REQUIRED_ERROR_MESSAGE } from "@/utils/supabase/superadmin";
@@ -154,10 +155,14 @@ export const approveProposedTagsAction = async (dimension: MemeTagDimension): Pr
   }
 };
 
-/** Start a run over every study, or only over `studyId`'s images and captions. */
-export const startRunAction = async (studyId: number | null = null): Promise<ActionResult<{ runId: number }>> => {
+/**
+ * Start a run for a scope key: `all` studies, one study id, or `student-votes` (memes voted on
+ * by people who answered the undergraduate question).
+ */
+export const startRunAction = async (key: string): Promise<ActionResult<{ runId: number }>> => {
   try {
-    if (studyId !== null && (!Number.isInteger(studyId) || studyId <= 0)) throw new Error("Invalid study id.");
+    const scope = parseScopeKey(key);
+    const studyId = scope.kind === "studies" ? scope.studyId : null;
     const supabase = await getAuthorizedClient();
     if (studyId !== null) {
       const { data: study, error: studyError } = await supabase.from("studies").select("id").eq("id", studyId).maybeSingle();
@@ -169,17 +174,20 @@ export const startRunAction = async (studyId: number | null = null): Promise<Act
       throw new Error("Approve at least one subject tag and one humor style tag before starting a run.");
     }
 
-    const imageIds = await fetchStudyImageIds(supabase, studyId);
-    if (imageIds.length === 0) {
-      throw new Error(studyId === null ? "No study images found." : `Study ${studyId} has no captioned images.`);
-    }
+    const imageIds = await fetchScopeImageIds(supabase, scope);
+    if (imageIds.length === 0) throw new Error(`No captioned images found for ${scopeLabel(scope)}.`);
 
     const modelName = getMemeTaggingModelName();
     // Only a running run with the same scope is replaced; runs for other studies keep going.
-    const runningForScope = supabase.from("meme_tagging_runs").update({ status: "cancelled" }).eq("status", "running");
-    const { error: cancelError } = await (studyId === null
-      ? runningForScope.is("study_id", null)
-      : runningForScope.eq("study_id", studyId));
+    let runningForScope = supabase
+      .from("meme_tagging_runs")
+      .update({ status: "cancelled" })
+      .eq("status", "running")
+      .eq("scope", scope.kind);
+    if (scope.kind === "studies") {
+      runningForScope = studyId === null ? runningForScope.is("study_id", null) : runningForScope.eq("study_id", studyId);
+    }
+    const { error: cancelError } = await runningForScope;
     if (cancelError) throw new Error(`Unable to close previous runs: ${cancelError.message}`);
 
     const { data, error } = await supabase
@@ -192,6 +200,7 @@ export const startRunAction = async (studyId: number | null = null): Promise<Act
         image_ids: imageIds,
         images_total: imageIds.length,
         study_id: studyId,
+        scope: scope.kind,
       })
       .select("id")
       .single();

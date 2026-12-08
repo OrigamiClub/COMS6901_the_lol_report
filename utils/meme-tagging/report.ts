@@ -84,6 +84,7 @@ const getReportRun = async (supabase: Client, studyId: number) => {
   const { data: completed, error } = await supabase
     .from("meme_tagging_runs")
     .select(columns)
+    .eq("scope", "studies")
     .or(coversStudy)
     .eq("status", "completed")
     .order("id", { ascending: false })
@@ -95,6 +96,7 @@ const getReportRun = async (supabase: Client, studyId: number) => {
   const { data: latest, error: latestError } = await supabase
     .from("meme_tagging_runs")
     .select(columns)
+    .eq("scope", "studies")
     .or(coversStudy)
     .order("id", { ascending: false })
     .limit(1)

@@ -5,6 +5,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database, Json, Tables } from "@/src/types/supabase";
 import { mapWithConcurrency } from "@/utils/meme-tagging/concurrency";
 import type { MemeTagDimension, TaxonomyTag } from "@/utils/meme-tagging/schema";
+import { scopeKey, scopeOfRun, type TaggingScope } from "@/utils/meme-tagging/scope";
+import { fetchStudentGroups, fetchStudentVotes } from "@/utils/student-audience/labels";
 
 type Client = SupabaseClient<Database>;
 
@@ -64,6 +66,24 @@ export const fetchStudyImageIds = async (supabase: Client, studyId: number | nul
   return [...imageIds].sort();
 };
 
+/** Distinct image ids behind the captions that labeled students (undergrad question) voted on. */
+export const fetchStudentVoteImageIds = async (supabase: Client): Promise<string[]> => {
+  const votes = await fetchStudentVotes(supabase, await fetchStudentGroups(supabase));
+  const captionIds = [...new Set(votes.map((vote) => vote.caption_id))];
+  const imageIds = new Set<string>();
+  for (const ids of chunk(captionIds, IN_CHUNK_SIZE)) {
+    const { data, error } = await supabase.from("captions").select("image_id").in("id", ids);
+    if (error) fail("Unable to load voted captions", error);
+    for (const row of data ?? []) {
+      if (row.image_id) imageIds.add(row.image_id);
+    }
+  }
+  return [...imageIds].sort();
+};
+
+export const fetchScopeImageIds = (supabase: Client, scope: TaggingScope) =>
+  scope.kind === "student_votes" ? fetchStudentVoteImageIds(supabase) : fetchStudyImageIds(supabase, scope.studyId);
+
 export const listMemeTags = async (supabase: Client): Promise<MemeTagRow[]> => {
   const { data, error } = await supabase
     .from("meme_tags")
@@ -92,10 +112,15 @@ export const getActiveTaxonomy = async (supabase: Client): Promise<TaxonomySnaps
   return snapshot;
 };
 
-/** Latest run for one scope: a single study, or `null` for runs over all studies. */
-export const getLatestRun = async (supabase: Client, studyId: number | null): Promise<MemeTaggingRunRow | null> => {
-  const query = supabase.from("meme_tagging_runs").select("*");
-  const { data, error } = await (studyId === null ? query.is("study_id", null) : query.eq("study_id", studyId))
+/** Latest run for one scope: a single study, all studies, or memes students voted on. */
+export const getLatestRun = async (supabase: Client, scope: TaggingScope): Promise<MemeTaggingRunRow | null> => {
+  let query = supabase.from("meme_tagging_runs").select("*");
+  if (scope.kind === "student_votes") query = query.eq("scope", "student_votes");
+  else {
+    query = query.eq("scope", "studies");
+    query = scope.studyId === null ? query.is("study_id", null) : query.eq("study_id", scope.studyId);
+  }
+  const { data, error } = await query
     .order("id", { ascending: false })
     .limit(1)
     .maybeSingle();
@@ -107,7 +132,7 @@ export const getLatestRun = async (supabase: Client, studyId: number | null): Pr
 export const listRunningRuns = async (supabase: Client) => {
   const { data, error } = await supabase
     .from("meme_tagging_runs")
-    .select("id, study_id, created_datetime_utc")
+    .select("id, study_id, scope, created_datetime_utc")
     .eq("status", "running")
     .order("id", { ascending: false });
   if (error) fail("Unable to load running tagging runs", error);
@@ -176,14 +201,34 @@ export type ImageWorkItem = {
   captions: { id: string; content: string }[];
 };
 
+/** Caption ids among `candidateIds` that at least one of `voterIds` voted on. */
+const filterCaptionsVotedBy = async (supabase: Client, candidateIds: string[], voterIds: Set<string>) => {
+  const voted = new Set<string>();
+  for (const ids of chunk(candidateIds, IN_CHUNK_SIZE)) {
+    for (let from = 0; ; from += PAGE_SIZE) {
+      const { data, error } = await supabase
+        .from("caption_votes")
+        .select("caption_id, profile_id")
+        .in("caption_id", ids)
+        .order("id", { ascending: true })
+        .range(from, from + PAGE_SIZE - 1);
+      if (error) fail("Unable to load caption votes", error);
+      for (const row of data ?? []) if (voterIds.has(row.profile_id)) voted.add(row.caption_id);
+      if ((data?.length ?? 0) < PAGE_SIZE) break;
+    }
+  }
+  return voted;
+};
+
 /**
- * One image with its study captions. Captions outside any study are skipped; with
- * `studyId`, only captions in that study are included.
+ * One image with the captions in scope: study captions (all studies, or one study), or,
+ * for the student-votes scope, captions that `studentIds` voted on.
  */
 export const getImageWorkItem = async (
   supabase: Client,
   imageId: string,
-  studyId: number | null = null,
+  scope: TaggingScope = { kind: "studies", studyId: null },
+  studentIds: Set<string> = new Set(),
 ): Promise<ImageWorkItem | null> => {
   const { data: image, error: imageError } = await supabase
     .from("images")
@@ -201,13 +246,17 @@ export const getImageWorkItem = async (
   if (captionError) fail("Unable to load captions", captionError);
 
   const candidateIds = (captions ?? []).map((caption) => caption.id);
-  const studyCaptionIds = new Set<string>();
-  for (const ids of chunk(candidateIds, IN_CHUNK_SIZE)) {
-    let query = supabase.from("study_caption_mappings").select("caption_id").in("caption_id", ids);
-    if (studyId !== null) query = query.eq("study_id", studyId);
-    const { data, error } = await query;
-    if (error) fail("Unable to load study caption mappings", error);
-    for (const row of data ?? []) studyCaptionIds.add(row.caption_id);
+  let scopeCaptionIds = new Set<string>();
+  if (scope.kind === "student_votes") {
+    scopeCaptionIds = await filterCaptionsVotedBy(supabase, candidateIds, studentIds);
+  } else {
+    for (const ids of chunk(candidateIds, IN_CHUNK_SIZE)) {
+      let query = supabase.from("study_caption_mappings").select("caption_id").in("caption_id", ids);
+      if (scope.studyId !== null) query = query.eq("study_id", scope.studyId);
+      const { data, error } = await query;
+      if (error) fail("Unable to load study caption mappings", error);
+      for (const row of data ?? []) scopeCaptionIds.add(row.caption_id);
+    }
   }
 
   return {
@@ -217,7 +266,7 @@ export const getImageWorkItem = async (
     captions: (captions ?? [])
       .flatMap((caption) => {
         const content = caption.content?.trim();
-        return studyCaptionIds.has(caption.id) && content ? [{ id: caption.id, content }] : [];
+        return scopeCaptionIds.has(caption.id) && content ? [{ id: caption.id, content }] : [];
       }),
   };
 };
@@ -295,16 +344,16 @@ export const listUnfitNotes = async (supabase: Client, runId: number, limit = 25
 
 export type StudyRunStatus = { run_id: number; status: string };
 
-/** Latest run per scope: keyed by study id, with `all` for runs over every study. */
+/** Latest run per scope, keyed by `scopeKey` (study id, `all`, or `student-votes`). */
 export const getLatestRunStatusByScope = async (supabase: Client) => {
   const { data, error } = await supabase
     .from("meme_tagging_runs")
-    .select("id, study_id, status")
+    .select("id, study_id, scope, status")
     .order("id", { ascending: false });
   if (error) fail("Unable to load tagging runs", error);
   const byScope: Record<string, StudyRunStatus> = {};
   for (const run of data ?? []) {
-    const key = run.study_id === null ? "all" : run.study_id.toString();
+    const key = scopeKey(scopeOfRun(run));
     byScope[key] ??= { run_id: run.id, status: run.status };
   }
   return byScope;

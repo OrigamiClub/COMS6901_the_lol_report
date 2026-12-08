@@ -2959,6 +2959,7 @@ export type Database = {
           modified_by_user_id: string | null
           modified_datetime_utc: string
           prompt_version: string
+          scope: string
           status: string
           study_id: number | null
           taxonomy_snapshot: Json
@@ -2976,6 +2977,7 @@ export type Database = {
           modified_by_user_id?: string | null
           modified_datetime_utc?: string
           prompt_version: string
+          scope?: string
           status?: string
           study_id?: number | null
           taxonomy_snapshot: Json
@@ -2993,6 +2995,7 @@ export type Database = {
           modified_by_user_id?: string | null
           modified_datetime_utc?: string
           prompt_version?: string
+          scope?: string
           status?: string
           study_id?: number | null
           taxonomy_snapshot?: Json
