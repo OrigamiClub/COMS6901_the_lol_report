@@ -60,33 +60,30 @@ type MemeNode = SimulationNodeDatum & {
 
 const HEART_PATH =
   "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z";
-const CRACK_PATH = "M12.8 5 L10.2 10.2 L13.6 12.8 L11.2 18.5";
-
-/** A heart (liked more) or broken heart (liked less), drawn in a 24-unit box centered on (0, 0). */
-function HeartShape({ color, broken = false }: { color: string; broken?: boolean }) {
+/**
+ * A filled heart (liked more) or an outlined sad face (liked less), drawn in a 24-unit box centered on (0, 0).
+ * The face is an outline with a light fill so it reads as clearly different from a heart without shouting.
+ */
+function HeartShape({ color, sad = false }: { color: string; sad?: boolean }) {
+  if (sad) {
+    return (
+      <g>
+        <circle r={9} style={{ fill: "var(--background)", stroke: color }} strokeWidth={2.2} />
+        <circle cx={-3.2} cy={-2.2} r={1.4} style={{ fill: color }} />
+        <circle cx={3.2} cy={-2.2} r={1.4} style={{ fill: color }} />
+        <path d="M-4 4.6 Q0 1.2 4 4.6" fill="none" style={{ stroke: color }} strokeWidth={1.8} strokeLinecap="round" />
+      </g>
+    );
+  }
   return (
     <g transform="translate(-12 -12)">
-      <path
-        d={HEART_PATH}
-        style={{ fill: color, stroke: "var(--background)" }}
-        strokeWidth={1.5}
-        fillOpacity={broken ? 0.55 : 1}
-      />
-      {broken ? (
-        <path
-          d={CRACK_PATH}
-          fill="none"
-          style={{ stroke: "var(--background)" }}
-          strokeWidth={2.2}
-          strokeLinejoin="round"
-        />
-      ) : null}
+      <path d={HEART_PATH} style={{ fill: color, stroke: "var(--background)" }} strokeWidth={1.5} />
     </g>
   );
 }
 
 /** Inline heart icon for text (legend, cards, key). */
-function HeartIcon({ color, broken = false, size = 12 }: { color: string; broken?: boolean; size?: number }) {
+function HeartIcon({ color, sad = false, size = 12 }: { color: string; sad?: boolean; size?: number }) {
   return (
     <svg
       viewBox="-12 -12 24 24"
@@ -95,7 +92,7 @@ function HeartIcon({ color, broken = false, size = 12 }: { color: string; broken
       aria-hidden="true"
       className="inline-block shrink-0 align-[-2px]"
     >
-      <HeartShape color={color} broken={broken} />
+      <HeartShape color={color} sad={sad} />
     </svg>
   );
 }
@@ -492,8 +489,8 @@ export function DemographicJokes({
                     className={`grid grid-cols-[minmax(0,8.5rem)_1fr_auto] items-center gap-2 text-xs ${tooFew ? "opacity-60" : ""}`}
                   >
                     <span className="flex min-w-0 items-center gap-1.5">
-                      {/* Heart = this group liked it more than everyone did; broken heart = less. */}
-                      <HeartIcon color={answerColor(row.bucket)} broken={row.rate < overall} />
+                      {/* Heart = this group liked it more than everyone did; sad face = less. */}
+                      <HeartIcon color={answerColor(row.bucket)} sad={row.rate < overall} />
                       <span className="truncate" title={grouping.buckets[row.bucket]}>
                         {grouping.buckets[row.bucket]}
                       </span>
@@ -713,7 +710,7 @@ export function DemographicJokes({
           </g>
           {focusJoke !== null ? (
             // For the joke in focus: a heart on each group's line if that group liked it more than the groups'
-            // average, a broken heart if less; bigger = further from the average.
+            // average, a sad face if less; bigger = further from the average.
             <g className="pointer-events-none">
               {layout.anchors.map((anchor) => {
                 const node = layout.nodes[focusJoke];
@@ -725,7 +722,7 @@ export function DemographicJokes({
                     key={anchor.bucket}
                     transform={`translate(${((node.x ?? 0) + anchor.x) / 2} ${((node.y ?? 0) + anchor.y) / 2}) scale(${size})`}
                   >
-                    <HeartShape color={answerColor(anchor.bucket)} broken={lift < 0} />
+                    <HeartShape color={answerColor(anchor.bucket)} sad={lift < 0} />
                   </g>
                 );
               })}
@@ -834,7 +831,7 @@ export function DemographicJokes({
                       opacity={0.35 + 0.65 * (glow ?? 1)}
                       className="pointer-events-none"
                     >
-                      <HeartShape color={answerColor(activeGroup)} broken={groupLift < 0} />
+                      <HeartShape color={answerColor(activeGroup)} sad={groupLift < 0} />
                     </g>
                   ) : null}
                   {isTags ? (
@@ -959,7 +956,7 @@ export function DemographicJokes({
         ) : activeGroup !== null ? (
           <span className="app-muted">
             <HeartIcon color={answerColor(activeGroup)} /> = {grouping.buckets[activeGroup]} liked it more than the
-            other groups did, <HeartIcon color={answerColor(activeGroup)} broken /> = less. The closer a joke is to this
+            other groups did, <HeartIcon color={answerColor(activeGroup)} sad /> = less. The closer a joke is to this
             group, the brighter its halo.
           </span>
         ) : (
@@ -968,7 +965,7 @@ export function DemographicJokes({
             {formatPercent(sizeRange.high)}) · <strong>closer to a heart</strong> = that group liked it more ·{" "}
             <strong>thicker line</strong> = higher like rate in that group · <strong>solid border</strong> = likely a
             real difference, <strong>dashed</strong> = could be chance. Hover a group or a joke to see hearts{" "}
-            <HeartIcon color="var(--muted)" /> and broken hearts <HeartIcon color="var(--muted)" broken />.
+            <HeartIcon color="var(--muted)" /> and sad faces <HeartIcon color="var(--muted)" sad />.
           </span>
         )}
       </p>
@@ -1038,7 +1035,7 @@ export function DemographicJokes({
           </li>
           <li>
             <strong>Hearts:</strong> each group is a heart on the outer ring. For a joke, a group gets a heart if it
-            liked the joke more than the groups&apos; average and a broken heart if less (on the cards, compared with
+            liked the joke more than the groups&apos; average and a sad face if less (on the cards, compared with
             everyone&apos;s rate). Hovering a group lights up every joke by its distance from that group: the closest
             jokes get the brightest halo, fading with distance.
           </li>
