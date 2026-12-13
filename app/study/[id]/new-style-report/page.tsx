@@ -13,7 +13,6 @@ import {
   type StudyNewStyleUserTableRow,
 } from "@/components/study-new-style-report-tables";
 import type { Database, Tables } from "@/src/types/supabase";
-import { formatDurationFromMinutes } from "@/utils/format-duration";
 import { fetchDemographicAnswers } from "@/utils/demographics/answers";
 import { buildJokeAnalysis } from "@/utils/demographics/joke-analysis";
 import { createClient } from "@/utils/supabase/server";
@@ -27,14 +26,6 @@ const QUERY_RETRY_ATTEMPTS = 3;
 const QUERY_RETRY_BASE_DELAY_MS = 150;
 const QUERY_PAGE_SIZE = 1000;
 const MS_PER_MINUTE = 1000 * 60;
-
-/** Links in the section menu under the header; ids match the sections below (and inside the participant network). */
-const REPORT_SECTIONS = [
-  { id: "report-overview", label: "Overview" },
-  { id: "joke-breakdown", label: "Jokes by group" },
-  { id: "demographic-gaps", label: "Overall like rates by demographic" },
-  { id: "more-study-details", label: "Captions and users" },
-];
 
 type NewStyleReportSearchParams = Promise<{
   minUserNavigationEvents?: string;
@@ -875,9 +866,11 @@ export default async function NewStyleReportPage({
 
   // Every joke's like rate per demographic group (and all jokes together per survey question).
   const peopleByMapping = new Map(report.caption_people.map((row) => [row.mapping_id, row]));
+  const participantIds = [...new Set(navigationRows.map((row) => row.profile_id))];
+  const answeredCount = participantIds.filter((id) => (demographics.answersByProfile.get(id)?.size ?? 0) > 0).length;
   const { groupings, jokes, gapQuestions } = buildJokeAnalysis({
     demographics,
-    participantIds: [...new Set(navigationRows.map((row) => row.profile_id))],
+    participantIds,
     audiences: [...report.caption_rows]
       .sort((a, b) => a.mapping_id - b.mapping_id)
       .map((row) => ({
@@ -905,26 +898,19 @@ export default async function NewStyleReportPage({
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <p className="app-kicker text-xs font-semibold uppercase tracking-[0.24em]">
-                Humor Study Stats
+                Study report
               </p>
-              <h1 className="text-2xl font-semibold">New Study Interface Report</h1>
+              <h1 className="text-2xl font-bold sm:text-3xl">{getStudyLabel(report.study)}</h1>
+              <p className="app-muted mt-1 text-sm">
+                <LocalStudyWindow
+                  start={report.study.start_datetime_utc ?? report.study.created_datetime_utc}
+                  end={report.study.end_datetime_utc}
+                />
+              </p>
             </div>
             <StudyHeaderActions studyId={requestedStudyId} current="study-overview" />
           </div>
 
-          <section className="app-card rounded-xl p-5">
-            <p className="app-kicker text-xs font-semibold uppercase tracking-[0.2em]">
-              Current Study
-            </p>
-            <p className="mt-2 text-2xl font-bold sm:text-3xl">{getStudyLabel(report.study)}</p>
-            <p className="app-muted mt-2 text-sm">
-              Study window:{" "}
-              <LocalStudyWindow
-                start={report.study.start_datetime_utc ?? report.study.created_datetime_utc}
-                end={report.study.end_datetime_utc}
-              />
-            </p>
-          </section>
 
           <ReportLoadForm
             disabled={studies.length === 0}
@@ -936,7 +922,7 @@ export default async function NewStyleReportPage({
             }}
           >
             <label className="app-muted space-y-1 text-sm">
-              <span className="block">Change Study</span>
+              <span className="block">Change study</span>
               <select
                 name="studyId"
                 defaultValue={requestedStudyId.toString()}
@@ -950,17 +936,6 @@ export default async function NewStyleReportPage({
                 ))}
               </select>
             </label>
-            <label className="app-muted space-y-1 text-sm">
-              <span className="block">Min user nav events</span>
-              <input
-                type="number"
-                name="minUserNavigationEvents"
-                min={1}
-                max={MAX_MIN_USER_NAVIGATION_EVENTS}
-                defaultValue={minUserNavigationEventsResult.value}
-                className="app-input h-9 w-48 rounded-md px-2 text-sm outline-none"
-              />
-            </label>
           </ReportLoadForm>
           {!minUserNavigationEventsResult.isValid && params.minUserNavigationEvents ? (
             <p className="text-sm text-amber-700 dark:text-amber-300">
@@ -970,23 +945,10 @@ export default async function NewStyleReportPage({
           ) : null}
         </header>
 
-        {/* Not sticky: a pinned bar would slide over meme images and captions while scrolling. */}
-        <nav aria-label="Report sections" className="app-card rounded-xl px-4 py-3">
-          <ul className="flex flex-wrap gap-x-4 gap-y-2 text-sm">
-            {REPORT_SECTIONS.map((section) => (
-              <li key={section.id}>
-                <a href={`#${section.id}`} className="underline-offset-2 hover:underline">
-                  {section.label}
-                </a>
-              </li>
-            ))}
-          </ul>
-        </nav>
-
         <section id="report-overview" aria-label="Overview" className="grid scroll-mt-6 gap-3 md:grid-cols-3">
           <article className="app-card app-stat-card-teal rounded-xl p-4">
             <p className="app-kicker text-xs font-semibold uppercase tracking-wide">
-              Users
+              Participants
             </p>
             <p className="mt-2 text-2xl font-semibold">
               {report.distinct_navigation_users.toLocaleString()}
@@ -994,10 +956,13 @@ export default async function NewStyleReportPage({
           </article>
           <article className="app-card app-stat-card-sky rounded-xl p-4">
             <p className="app-kicker text-xs font-semibold uppercase tracking-wide">
-              Median Next Caption
+              Answered the survey
             </p>
             <p className="mt-2 text-2xl font-semibold">
-              {formatDurationFromMinutes(report.median_time_to_next_caption_minutes)}
+              {answeredCount.toLocaleString()}{" "}
+              <span className="app-muted text-base font-normal">
+                of {report.distinct_navigation_users.toLocaleString()}
+              </span>
             </p>
           </article>
           <article className="app-card app-stat-card-amber rounded-xl p-4">
@@ -1016,11 +981,9 @@ export default async function NewStyleReportPage({
 
         <section id="joke-breakdown" className="scroll-mt-6 space-y-2">
           <div>
-            <h2 className="text-lg font-semibold">Which Groups Each Joke Landed With</h2>
+            <h2 className="text-lg font-semibold">Which groups each joke landed with</h2>
             <p className="app-muted text-sm">
-              Each thumbnail is a joke, placed among demographic groups: jokes every group liked about equally sit in the
-              middle, and jokes one group liked more are pulled toward that group. Bigger thumbnails were liked by more
-              people overall.
+              Jokes every group liked equally sit in the middle; jokes one group liked more are pulled toward it.
             </p>
           </div>
           <DemographicJokes jokes={jokes} groupings={groupings} />
@@ -1030,15 +993,18 @@ export default async function NewStyleReportPage({
           <summary className="cursor-pointer text-lg font-semibold">Overall like rates by demographic</summary>
           <div>
             <p className="app-muted text-sm">
-              All jokes together: the like rate for each answer, and whether the gap between answers is bigger than
-              chance would produce. Overall numbers can hide jokes that split groups in opposite directions, so check
-              the jokes above too.
+              All jokes together, by answer. This can hide jokes that split groups in opposite directions.
             </p>
           </div>
           <DemographicGaps questions={gapQuestions} />
         </details>
 
-        <details id="more-study-details" className="scroll-mt-6 space-y-4">
+        {/* Opens itself after the threshold form submits, so the result isn't hidden in a closed section. */}
+        <details
+          id="more-study-details"
+          open={params.minUserNavigationEvents !== undefined}
+          className="scroll-mt-6 space-y-4"
+        >
           <summary className="cursor-pointer text-lg font-semibold">More study details: captions and users</summary>
           <section id="caption-breakdown" className="space-y-2">
             <div>
@@ -1056,10 +1022,26 @@ export default async function NewStyleReportPage({
             <div>
               <h2 className="text-lg font-semibold">User Breakdown</h2>
               <p className="app-muted text-sm">
-                Loaded {thresholdUserRows.length.toLocaleString()} users with at least{" "}
+                {thresholdUserRows.length.toLocaleString()} users with at least{" "}
                 {minUserNavigationEventsResult.value.toLocaleString()} navigation events.
               </p>
             </div>
+            <form method="get" action="#more-study-details" className="flex flex-wrap items-end gap-2">
+            <label className="app-muted space-y-1 text-sm">
+              <span className="block">Minimum navigation events</span>
+              <input
+                type="number"
+                name="minUserNavigationEvents"
+                min={1}
+                max={MAX_MIN_USER_NAVIGATION_EVENTS}
+                defaultValue={minUserNavigationEventsResult.value}
+                className="app-input h-9 w-48 rounded-md px-2 text-sm outline-none"
+              />
+            </label>
+              <button type="submit" className="app-button h-9 rounded-md px-3 text-sm">
+                Apply
+              </button>
+            </form>
             {thresholdUserRows.length ? (
               <StudyNewStyleUserTable rows={thresholdUserRows} />
             ) : (

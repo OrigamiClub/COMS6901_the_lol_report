@@ -17,7 +17,7 @@ const QUESTION_LABELS: Record<number, string> = {
   3: "Transfer student",
   4: "School",
   5: "Major",
-  6: "Columbia undergrad",
+  6: "Undergrad status",
 };
 
 /** Shorter answer text where the survey's wording is long. */

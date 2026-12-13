@@ -1,6 +1,5 @@
 import Link from "next/link";
 
-import { AiTagMenu } from "@/components/ai-tag-menu";
 import { DashboardStudyCard } from "@/components/dashboard-study-card";
 import { NEW_STYLE_MIN_STUDY_ID } from "@/components/study-header-actions";
 import { StudyJumpForm } from "@/components/study-jump-form";
@@ -193,8 +192,6 @@ export default async function Home({ searchParams }: HomeProps) {
             </section>
           ) : null}
 
-          <AiTagMenu items={aiTagItems} />
-
           <details className="group">
             <summary className="app-button inline-flex cursor-pointer list-none items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition marker:content-none">
               More reports
@@ -202,27 +199,40 @@ export default async function Home({ searchParams }: HomeProps) {
                 &#9660;
               </span>
             </summary>
-            <div className="app-card mt-3 grid w-full gap-2 rounded-xl p-3 sm:grid-cols-2 lg:grid-cols-3">
-              {additionalReports.map((reportOption) =>
-                reportOption.href ? (
-                  <Link
-                    key={reportOption.title}
-                    href={reportOption.href}
-                    className="app-button rounded-lg px-3 py-2 text-sm transition"
-                  >
-                    <span className="block font-medium">{reportOption.title}</span>
-                    <span className="app-muted mt-0.5 block text-xs">{reportOption.description}</span>
-                  </Link>
-                ) : (
-                  <span
-                    key={reportOption.title}
-                    className="app-button cursor-not-allowed rounded-lg px-3 py-2 text-sm opacity-60"
-                  >
-                    <span className="block font-medium">{reportOption.title}</span>
-                    <span className="app-muted mt-0.5 block text-xs">{reportOption.description}</span>
-                  </span>
-                ),
-              )}
+            {/* One menu for everything beyond the study cards; AI tag tools are a labeled group inside it. */}
+            <div className="app-card mt-3 space-y-3 rounded-xl p-3">
+              {[
+                { heading: null, items: additionalReports },
+                { heading: "AI tags", items: aiTagItems },
+              ].map((group) => (
+                <div key={group.heading ?? "reports"} className="space-y-2">
+                  {group.heading ? (
+                    <p className="app-kicker text-xs font-semibold uppercase tracking-wide">{group.heading}</p>
+                  ) : null}
+                  <div className="grid w-full gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {group.items.map((reportOption) =>
+                      reportOption.href ? (
+                        <Link
+                          key={reportOption.title}
+                          href={reportOption.href}
+                          className="app-button rounded-lg px-3 py-2 text-sm transition"
+                        >
+                          <span className="block font-medium">{reportOption.title}</span>
+                          <span className="app-muted mt-0.5 block text-xs">{reportOption.description}</span>
+                        </Link>
+                      ) : (
+                        <span
+                          key={reportOption.title}
+                          className="app-button cursor-not-allowed rounded-lg px-3 py-2 text-sm opacity-60"
+                        >
+                          <span className="block font-medium">{reportOption.title}</span>
+                          <span className="app-muted mt-0.5 block text-xs">{reportOption.description}</span>
+                        </span>
+                      ),
+                    )}
+                  </div>
+                </div>
+              ))}
             </div>
           </details>
         </section>

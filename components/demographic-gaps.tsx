@@ -80,13 +80,14 @@ export function DemographicGaps({ questions: allQuestions }: { questions: Demogr
                   {result.pValue === null
                     ? "Only one answer group"
                     : clearGap
-                      ? `Clear gap · ${formatPValue(result.pValue)}`
-                      : `Could be chance · ${formatPValue(result.pValue)}`}
+                      ? "Clear gap"
+                      : "Could be chance"}
                 </span>
               </div>
               <p className="app-muted text-xs">
                 {question.text} {result.answered} participants answered · gap between highest and lowest{" "}
                 {formatPoints(result.gap)} · everyone who answered {formatPercent(result.overall)}
+                {result.pValue !== null ? ` · chance check ${formatPValue(result.pValue)}` : ""}
               </p>
               <ul className="space-y-1.5">
                 {result.rows.map((row) => (

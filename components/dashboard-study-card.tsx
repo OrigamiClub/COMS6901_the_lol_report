@@ -59,7 +59,6 @@ export function DashboardStudyCard({ study, summary, featured = false }: Dashboa
   const quickLinks = isNewStyle
     ? [
         { href: `/study/${study.id}/new-style-report#joke-breakdown`, label: "Jokes by group" },
-        { href: `/study/${study.id}/new-style-report#demographic-gaps`, label: "Like rates by demographic" },
       ]
     : [];
 

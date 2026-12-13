@@ -8,6 +8,7 @@ import {
   bucketAnswers,
   compareLikeRates,
   MIN_JOKE_GROUP_VIEWERS,
+  OTHER_BUCKET,
 } from "@/utils/demographics/stats";
 
 /** One joke (image + caption) and the distinct people who saw and liked it. */
@@ -73,9 +74,27 @@ const buildGroupingSources = (demographics: DemographicAnswers, participantIds: 
   ]
     .map((source) => ({ ...source, ...bucketAnswers(participantIds.map(source.answerFor)) }))
     .filter((source) => source.buckets.length >= 2);
+  // Undergrad status alone first (the most asked-for split), then school + undergrad status, then the rest.
   const rank = (key: string) =>
-    key === `q4-q${UNDERGRAD_QUESTION_ID}` ? 0 : key === `q${UNDERGRAD_QUESTION_ID}` ? 1 : 2;
-  return sources.sort((a, b) => rank(a.key) - rank(b.key));
+    key === `q${UNDERGRAD_QUESTION_ID}` ? 0 : key === `q4-q${UNDERGRAD_QUESTION_ID}` ? 1 : 2;
+  return sources
+    .map((source) => {
+      const sizes = source.buckets.map(() => 0);
+      for (const profileId of participantIds) {
+        const bucket = source.bucketOf(source.answerFor(profileId));
+        if (bucket !== null) sizes[bucket] = (sizes[bucket] ?? 0) + 1;
+      }
+      return { ...source, sizes };
+    })
+    .filter((source) => {
+      // Drop splits that are mostly "Other answers" (too many small answers to compare, e.g. major).
+      const otherIndex = source.buckets.indexOf(OTHER_BUCKET);
+      if (otherIndex === -1) return true;
+      const other = source.sizes[otherIndex] ?? 0;
+      const largestNamed = Math.max(0, ...source.sizes.filter((_, index) => index !== otherIndex));
+      return other <= largestNamed && source.buckets.length - 1 >= 2;
+    })
+    .sort((a, b) => rank(a.key) - rank(b.key));
 };
 
 /**
@@ -98,14 +117,13 @@ export const buildJokeAnalysis = ({
   tagSets?: TagSetSource[];
 }) => {
   const sources = buildGroupingSources(demographics, participantIds);
-  const groupings: DemographicGrouping[] = sources.map((source) => {
-    const sizes = source.buckets.map(() => 0);
-    for (const profileId of participantIds) {
-      const bucket = source.bucketOf(source.answerFor(profileId));
-      if (bucket !== null) sizes[bucket] = (sizes[bucket] ?? 0) + 1;
-    }
-    return { key: source.key, label: source.label, description: source.description, buckets: source.buckets, sizes };
-  });
+  const groupings: DemographicGrouping[] = sources.map((source) => ({
+    key: source.key,
+    label: source.label,
+    description: source.description,
+    buckets: source.buckets,
+    sizes: source.sizes,
+  }));
 
   const shown = audiences.filter((audience) => audience.viewer_ids.length > 0);
   const resultsByGrouping = sources.map((source) => {

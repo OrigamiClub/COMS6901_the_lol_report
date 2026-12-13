@@ -86,9 +86,7 @@ export default async function SidechatReportPage({ searchParams }: SidechatPageP
       },
     ],
   });
-  const taggedJokes = audiences.filter((audience) => captionTagOf(audience) || imageTagOf(audience)).length;
   const answered = participantIds.filter((id) => (demographics.answersByProfile.get(id)?.size ?? 0) > 0).length;
-  const studyList = selected.map((row) => `#${row.id}${row.slug ? ` ${row.slug}` : ""}`).join(", ");
 
   return (
     <main className="page-shell min-h-screen p-6 text-foreground">
@@ -105,51 +103,57 @@ export default async function SidechatReportPage({ searchParams }: SidechatPageP
           </div>
           <p className="app-muted max-w-3xl text-sm">
             Sidechat&apos;s audience is mostly current Columbia undergrads. Pick the studies to combine for more data,
-            then see which jokes landed with which groups of students. Copy the results to paste into a chatbot while you
-            draft.
+            then see which jokes landed with which groups of students. Copy the results to paste into a chatbot while
+            you draft.
           </p>
         </header>
 
-        <form method="get" className="app-card space-y-3 rounded-xl p-4">
-          <fieldset>
-            <legend className="text-sm font-semibold">Studies to combine</legend>
-            <p className="app-muted text-xs">
-              A joke shown in more than one study counts once, and so does each person who saw it. Test studies are left
-              out.
-            </p>
-            <ul className="mt-2 grid max-h-64 gap-1 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
-              {studies.map((row) => (
-                <li key={row.id}>
-                  <label className="flex cursor-pointer items-start gap-2 rounded-md px-2 py-1 text-sm hover:bg-[var(--lift-track)]">
-                    <input
-                      type="checkbox"
-                      name="study"
-                      value={row.id}
-                      defaultChecked={selectedIds.includes(row.id)}
-                      className="mt-1"
-                    />
-                    <span>
-                      <span className="font-medium">#{row.id}</span> {row.slug ?? "Untitled study"}
-                      <span className="app-muted block text-xs">
-                        {row.participants.toLocaleString()} participants · {row.captions.toLocaleString()} jokes
+        {/* Collapsed to one line once studies are picked, so the results come first. */}
+        <details className="app-card rounded-xl p-4" open={selected.length === 0}>
+          <summary className="cursor-pointer text-sm">
+            <span className="font-semibold">
+              {selected.length} {selected.length === 1 ? "study" : "studies"} combined
+            </span>
+            <span className="app-muted">
+              {selected.length > 0 ? `: ${selected.map((row) => `#${row.id}`).join(", ")}` : ""} · Change
+            </span>
+          </summary>
+          <form method="get" className="mt-3 space-y-3">
+            <fieldset>
+              <legend className="sr-only">Studies to combine</legend>
+              <p className="app-muted text-xs">
+                A joke shown in more than one study counts once, and so does each person who saw it. Test studies are
+                left out.
+              </p>
+              <ul className="mt-2 grid max-h-64 gap-1 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
+                {studies.map((row) => (
+                  <li key={row.id}>
+                    <label className="flex cursor-pointer items-start gap-2 rounded-md px-2 py-1 text-sm hover:bg-[var(--lift-track)]">
+                      <input
+                        type="checkbox"
+                        name="study"
+                        value={row.id}
+                        defaultChecked={selectedIds.includes(row.id)}
+                        className="mt-1"
+                      />
+                      <span>
+                        <span className="font-medium">#{row.id}</span> {row.slug ?? "Untitled study"}
+                        <span className="app-muted block text-xs">
+                          {row.participants.toLocaleString()} participants · {row.captions.toLocaleString()} jokes
+                        </span>
                       </span>
-                    </span>
-                  </label>
-                </li>
-              ))}
-            </ul>
-          </fieldset>
-          <button type="submit" className="app-button app-button-primary rounded-md px-4 py-2 text-sm font-medium">
-            Show results
-          </button>
-        </form>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            </fieldset>
+            <button type="submit" className="app-button app-button-primary rounded-md px-4 py-2 text-sm font-medium">
+              Show results
+            </button>
+          </form>
+        </details>
 
-        <section aria-label="Data used" className="grid gap-3 sm:grid-cols-3">
-          <div className="app-card rounded-xl p-4">
-            <p className="app-muted text-xs font-semibold uppercase tracking-wide">Studies</p>
-            <p className="mt-1 text-2xl font-semibold tabular-nums">{selected.length}</p>
-            <p className="app-muted text-sm break-words">{studyList || "None selected"}</p>
-          </div>
+        <section aria-label="Data used" className="grid gap-3 sm:grid-cols-2">
           <div className="app-card rounded-xl p-4">
             <p className="app-muted text-xs font-semibold uppercase tracking-wide">Participants</p>
             <p className="mt-1 text-2xl font-semibold tabular-nums">{participantIds.length.toLocaleString()}</p>
@@ -164,23 +168,11 @@ export default async function SidechatReportPage({ searchParams }: SidechatPageP
 
         <section id="joke-breakdown" className="scroll-mt-6 space-y-2">
           <div>
-            <h2 className="text-lg font-semibold">Which Groups Each Joke Landed With</h2>
+            <h2 className="text-lg font-semibold">Which groups each joke landed with</h2>
             <p className="app-muted text-sm">
-              Each thumbnail is a joke, placed among demographic groups: jokes every group liked about equally sit in the
-              middle, and jokes one group liked more are pulled toward that group. Bigger thumbnails were liked by more
-              people overall. To reduce crowding, switch <strong>Show</strong> to AI tags, which pools jokes by
-              their caption or image tag.
+              Jokes every group liked equally sit in the middle; jokes one group liked more are pulled toward it.
+              Crowded? Switch <strong>Show</strong> to AI tags.
             </p>
-            {taggedJokes < jokes.length ? (
-              <p className="app-muted text-xs">
-                {taggedJokes} of {jokes.length} jokes have a tag from the current AI tag set, so the tag views leave the
-                rest out. Tag the other studies on the{" "}
-                <Link href="/tagging" className="underline">
-                  AI meme tagging page
-                </Link>
-                .
-              </p>
-            ) : null}
           </div>
           {jokes.length > 0 ? (
             <DemographicJokes
@@ -197,10 +189,7 @@ export default async function SidechatReportPage({ searchParams }: SidechatPageP
         {gapQuestions.length > 0 ? (
           <details id="demographic-gaps" className="scroll-mt-6 space-y-2">
             <summary className="cursor-pointer text-lg font-semibold">Overall like rates by demographic</summary>
-            <p className="app-muted text-sm">
-              All the selected jokes together: the like rate for each answer, and whether the gap between answers is
-              bigger than chance would produce.
-            </p>
+            <p className="app-muted text-sm">All the selected jokes together, by answer.</p>
             <DemographicGaps questions={gapQuestions} />
           </details>
         ) : null}
