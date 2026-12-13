@@ -22,8 +22,6 @@ export type DashboardStudySummary = {
 type DashboardStudyCardProps = {
   study: DashboardStudy;
   summary: DashboardStudySummary | null;
-  /** e.g. "tagged (run #3)" or "not tagged". */
-  tagStatus: string;
   featured?: boolean;
 };
 
@@ -40,8 +38,8 @@ const formatDateRange = (start: string | null, end: string | null) => {
 export const studyMainHref = (studyId: number) =>
   `/study/${studyId}/${studyId >= NEW_STYLE_MIN_STUDY_ID ? "new-style-report" : "study-detail"}`;
 
-/** Card for one study on the dashboard: dates, response totals, like rate, tagging status, and quick links. */
-export function DashboardStudyCard({ study, summary, tagStatus, featured = false }: DashboardStudyCardProps) {
+/** Card for one study on the dashboard: dates, response totals, like rate, and quick links. */
+export function DashboardStudyCard({ study, summary, featured = false }: DashboardStudyCardProps) {
   const isNewStyle = study.id >= NEW_STYLE_MIN_STUDY_ID;
   const hasViews = (summary?.captions_seen ?? 0) > 0;
   const likeRate = hasViews && summary ? summary.captions_liked / summary.captions_seen : null;
@@ -58,11 +56,12 @@ export function DashboardStudyCard({ study, summary, tagStatus, featured = false
         : null,
   ].filter((stat): stat is string => stat !== null);
 
-  const quickLinks = [
-    { href: `/study/${study.id}/humor-tags`, label: "Humor tags" },
-    ...(isNewStyle ? [{ href: `/study/${study.id}/new-style-report#like-overlap-graph`, label: "Participant groups" }] : []),
-    { href: `/tagging?studyId=${study.id}`, label: "Tag study" },
-  ];
+  const quickLinks = isNewStyle
+    ? [
+        { href: `/study/${study.id}/new-style-report#joke-breakdown`, label: "Jokes by group" },
+        { href: `/study/${study.id}/new-style-report#demographic-gaps`, label: "Like rates by demographic" },
+      ]
+    : [];
 
   return (
     <article
@@ -89,7 +88,6 @@ export function DashboardStudyCard({ study, summary, tagStatus, featured = false
       </div>
 
       <p className={`tabular-nums ${featured ? "text-base" : "text-sm"}`}>{stats.join(" · ")}</p>
-      <p className="app-muted text-xs">{tagStatus === "not tagged" ? "Not tagged yet" : `AI tags: ${tagStatus}`}</p>
 
       <div className="mt-auto flex flex-wrap items-center gap-2 pt-1">
         <Link

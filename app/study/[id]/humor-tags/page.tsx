@@ -2,7 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 
 import { ReportLoadForm } from "@/components/report-load-form";
-import { NEW_STYLE_MIN_STUDY_ID, StudyHeaderActions } from "@/components/study-header-actions";
+import { StudyHeaderActions } from "@/components/study-header-actions";
 import { buildStudyTagReport, type TagVoteSummary } from "@/utils/meme-tagging/report";
 import { MEME_TAG_DIMENSION_LABELS } from "@/utils/meme-tagging/schema";
 import { getStudyVoteValueLabel, STUDY_VOTE_VALUE_ORDER } from "@/utils/study-vote-events";
@@ -228,15 +228,6 @@ export default async function HumorTagsPage({ params }: HumorTagsPageProps) {
               </article>
             </section>
 
-            {studyId >= NEW_STYLE_MIN_STUDY_ID ? (
-              <p className="app-muted text-sm">
-                The humor style × subject heatmap is on the{" "}
-                <Link href={`/study/${studyId}/new-style-report#humor-tag-heatmap`} className="underline">
-                  new-style report
-                </Link>
-                .
-              </p>
-            ) : null}
 
             <TagTable
               title={MEME_TAG_DIMENSION_LABELS.humor_style}

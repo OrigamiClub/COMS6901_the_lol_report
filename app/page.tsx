@@ -1,10 +1,10 @@
 import Link from "next/link";
 
+import { AiTagMenu } from "@/components/ai-tag-menu";
 import { DashboardStudyCard } from "@/components/dashboard-study-card";
 import { NEW_STYLE_MIN_STUDY_ID } from "@/components/study-header-actions";
 import { StudyJumpForm } from "@/components/study-jump-form";
 import { TopNavbar } from "@/components/top-navbar";
-import { getLatestRunStatusByScope } from "@/utils/meme-tagging/queries";
 import { createClient } from "@/utils/supabase/server";
 
 /** Recent studies shown as cards below the latest one. */
@@ -12,20 +12,6 @@ const RECENT_STUDY_COUNT = 9;
 
 type HomeProps = {
   searchParams: Promise<{ showHidden?: string }>;
-};
-
-/** "tagged (run #3)", "in progress (run #5)", or "not tagged", falling back to a completed all-studies run. */
-const describeTagStatus = (
-  studyId: number,
-  runStatusByScope: Record<string, { run_id: number; status: string }>,
-) => {
-  const own = runStatusByScope[studyId.toString()];
-  const all = runStatusByScope.all;
-  if (own?.status === "completed") return `tagged (run #${own.run_id})`;
-  if (own?.status === "running") return `in progress (run #${own.run_id})`;
-  if (all?.status === "completed") return `tagged (all-studies run #${all.run_id})`;
-  if (own) return `${own.status} (run #${own.run_id})`;
-  return "not tagged";
 };
 
 export default async function Home({ searchParams }: HomeProps) {
@@ -37,14 +23,12 @@ export default async function Home({ searchParams }: HomeProps) {
       data: { user },
     },
     { data: studies, error: studiesError },
-    runStatusByScope,
   ] = await Promise.all([
     supabase.auth.getUser(),
     supabase
       .from("studies")
       .select("id, slug, start_datetime_utc, end_datetime_utc, is_hidden")
       .order("id", { ascending: false }),
-    getLatestRunStatusByScope(supabase),
   ]);
   if (studiesError) {
     throw new Error(`Unable to load studies: ${studiesError.message}`);
@@ -117,24 +101,27 @@ export default async function Home({ searchParams }: HomeProps) {
       href: latestStudyId ? `/study/${latestStudyId}/user-upvote-rate` : null,
     },
     {
+      title: "Selected user report",
+      description: "Analyze selected raters together",
+      href: latestStudyId ? `/study/${latestStudyId}/selected-user-report` : null,
+    },
+  ];
+
+  const aiTagItems = [
+    {
       title: "Votes by humor style and subject",
       description: "Compare upvote rates across AI tags",
       href: latestStudyId ? `/study/${latestStudyId}/humor-tags` : null,
     },
     {
       title: "Writing for Sidechat",
-      description: "What undergrads upvote vs. never undergrads",
+      description: "What undergrads upvote, by AI tag",
       href: "/reports/sidechat",
     },
     {
       title: "AI meme tagging",
       description: "Tag memes by humor style and subject",
       href: "/tagging",
-    },
-    {
-      title: "Selected user report",
-      description: "Analyze selected raters together",
-      href: latestStudyId ? `/study/${latestStudyId}/selected-user-report` : null,
     },
   ];
 
@@ -157,26 +144,10 @@ export default async function Home({ searchParams }: HomeProps) {
             />
           </header>
 
-          <Link
-            href="/reports/sidechat"
-            className="app-card flex flex-wrap items-center justify-between gap-3 rounded-xl p-5 transition hover:-translate-y-0.5"
-          >
-            <div className="max-w-2xl">
-              <p className="app-kicker text-xs font-semibold uppercase tracking-[0.24em]">For meme makers</p>
-              <h2 className="mt-1 text-xl font-semibold">Writing for Sidechat</h2>
-              <p className="app-muted mt-1 text-sm">
-                What current Columbia undergrads upvote, compared with people who were never undergrads here, with a
-                copy button for drafting memes with a chatbot.
-              </p>
-            </div>
-            <span className="app-button rounded-lg px-3 py-2 text-sm font-medium">Open report</span>
-          </Link>
-
           {featuredStudy ? (
             <DashboardStudyCard
               study={featuredStudy}
               summary={summaryByStudy.get(featuredStudy.id) ?? null}
-              tagStatus={describeTagStatus(featuredStudy.id, runStatusByScope)}
               featured
             />
           ) : (
@@ -202,7 +173,6 @@ export default async function Home({ searchParams }: HomeProps) {
                     key={study.id}
                     study={study}
                     summary={summaryByStudy.get(study.id) ?? null}
-                    tagStatus={describeTagStatus(study.id, runStatusByScope)}
                   />
                 ))}
               </div>
@@ -212,6 +182,8 @@ export default async function Home({ searchParams }: HomeProps) {
               </p>
             </section>
           ) : null}
+
+          <AiTagMenu items={aiTagItems} />
 
           <details className="group">
             <summary className="app-button inline-flex cursor-pointer list-none items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition marker:content-none">

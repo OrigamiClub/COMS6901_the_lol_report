@@ -1,9 +1,8 @@
-import Link from "next/link";
 import { notFound } from "next/navigation";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
-import { LikeOverlapGraph, type LikeGraphData } from "@/components/like-overlap-graph";
-import { HumorTagHeatmap, type HeatmapCell, type HeatmapMeme, type HeatmapTag } from "@/components/humor-tag-heatmap";
+import { DemographicGaps } from "@/components/demographic-gaps";
+import { DemographicJokes, type DemographicGrouping, type DemographicJoke } from "@/components/demographic-jokes";
 import { LocalStudyWindow } from "@/components/local-study-window";
 import { ReportLoadForm } from "@/components/report-load-form";
 import { StudyHeaderActions } from "@/components/study-header-actions";
@@ -15,8 +14,13 @@ import {
 } from "@/components/study-new-style-report-tables";
 import type { Database, Tables } from "@/src/types/supabase";
 import { formatDurationFromMinutes } from "@/utils/format-duration";
-import { getStudyPrimaryTags, type StudyPrimaryTags } from "@/utils/meme-tagging/report";
-import { fetchStudentGroups, type StudentGroup } from "@/utils/student-audience/labels";
+import { fetchDemographicAnswers, UNDERGRAD_QUESTION_ID } from "@/utils/demographics/answers";
+import {
+  adjustForManyTests,
+  bucketAnswers,
+  compareLikeRates,
+  MIN_JOKE_GROUP_VIEWERS,
+} from "@/utils/demographics/stats";
 import { createClient } from "@/utils/supabase/server";
 
 const NEW_STYLE_MIN_STUDY_ID = 7;
@@ -28,18 +32,13 @@ const QUERY_RETRY_ATTEMPTS = 3;
 const QUERY_RETRY_BASE_DELAY_MS = 150;
 const QUERY_PAGE_SIZE = 1000;
 const MS_PER_MINUTE = 1000 * 60;
-/** Heatmap cells seen by fewer people than this are left uncolored. */
-const HEATMAP_MIN_VIEWERS = 30;
 
 /** Links in the section menu under the header; ids match the sections below (and inside the participant network). */
 const REPORT_SECTIONS = [
   { id: "report-overview", label: "Overview" },
-  { id: "humor-tag-heatmap", label: "Humor × subject heatmap" },
-  { id: "like-overlap-graph", label: "Participant network" },
-  { id: "participant-groups", label: "Groups" },
-  { id: "group-disagreements", label: "Where groups disagree" },
-  { id: "caption-breakdown", label: "Captions" },
-  { id: "user-breakdown", label: "Users" },
+  { id: "joke-breakdown", label: "Jokes by group" },
+  { id: "demographic-gaps", label: "Overall like rates by demographic" },
+  { id: "more-study-details", label: "Captions and users" },
 ];
 
 type NewStyleReportSearchParams = Promise<{
@@ -140,7 +139,8 @@ type NewStyleReport = {
   user_rows: StudyNewStyleUserTableRow[];
   /** Viewer/liker counts are distinct people, so they sum to the study's seen/liked totals. */
   caption_rows: (StudyNewStyleCaptionTableRow & { viewers: number; likers: number })[];
-  like_graph: LikeGraphData;
+  /** Distinct people who saw and liked (same session) each mapped caption, for the per-joke breakdown. */
+  caption_people: { mapping_id: number; viewer_ids: string[]; liker_ids: string[] }[];
 };
 
 const roundNumber = (value: number, digits = 4) => Number(value.toFixed(digits));
@@ -660,7 +660,6 @@ const buildNewStyleReport = ({
   captionsById,
   imagesById,
   profilesById,
-  studentGroups,
 }: {
   study: StudySummary;
   mappings: StudyCaptionMappingRow[];
@@ -669,8 +668,6 @@ const buildNewStyleReport = ({
   captionsById: Map<string, CaptionSummary>;
   imagesById: Map<string, ImageSummary>;
   profilesById: Map<string, ProfileSummary>;
-  /** Current undergrad / never undergrad, from the demographic question. */
-  studentGroups: Map<string, StudentGroup>;
 }): NewStyleReport => {
   const userAccumulators = new Map<string, UserAccumulator>();
   const captionAccumulators = new Map<number, CaptionAccumulator>(
@@ -796,62 +793,6 @@ const buildNewStyleReport = ({
     };
   });
 
-  // Participants who liked at least one caption, and how many captions each pair both liked.
-  const graphNodeIndex = new Map<string, number>();
-  const graphNodes: LikeGraphData["nodes"] = [];
-  for (const row of userRows) {
-    if (row.captions_liked === 0) continue;
-    graphNodeIndex.set(row.profile_id, graphNodes.length);
-    graphNodes.push({
-      label: row.user_label,
-      liked: row.captions_liked,
-      seen: row.captions_seen,
-      student: studentGroups.get(row.profile_id) ?? null,
-      liked_captions: [],
-      seen_captions: [],
-    });
-  }
-  const graphCaptions: LikeGraphData["captions"] = [];
-  const pairWeights = new Map<number, number>();
-  for (const caption of captionAccumulators.values()) {
-    const likers = [...caption.liker_ids]
-      .map((profileId) => graphNodeIndex.get(profileId))
-      .filter((index): index is number => index !== undefined)
-      .sort((a, b) => a - b);
-    const viewers = [...caption.viewer_ids]
-      .map((profileId) => graphNodeIndex.get(profileId))
-      .filter((index): index is number => index !== undefined);
-    // Every caption a graph participant saw, so group-level rates (and the group heatmap) have their denominators.
-    if (viewers.length > 0) {
-      const captionIndex = graphCaptions.length;
-      const captionSummary = captionsById.get(caption.caption_id);
-      const image = captionSummary ? imagesById.get(captionSummary.image_id) : undefined;
-      graphCaptions.push({
-        caption_id: caption.caption_id,
-        text: getCaptionPreview(caption.caption_id, captionSummary),
-        image_url: image?.url ?? null,
-        image_description: image?.image_description ?? null,
-        style: null,
-        subject: null,
-        style_tag_id: null,
-        subject_tag_id: null,
-      });
-      for (const liker of likers) graphNodes[liker]?.liked_captions.push(captionIndex);
-      for (const viewer of viewers) graphNodes[viewer]?.seen_captions.push(captionIndex);
-    }
-    for (let a = 0; a < likers.length; a += 1) {
-      for (let b = a + 1; b < likers.length; b += 1) {
-        const key = (likers[a] as number) * graphNodes.length + (likers[b] as number);
-        pairWeights.set(key, (pairWeights.get(key) ?? 0) + 1);
-      }
-    }
-  }
-  const graphEdges: LikeGraphData["edges"] = [...pairWeights.entries()].map(([key, weight]) => [
-    Math.floor(key / graphNodes.length),
-    key % graphNodes.length,
-    weight,
-  ]);
-
   const totalUserCaptionsSeen = userRows.reduce((total, row) => total + row.captions_seen, 0);
   const totalUserCaptionsLiked = userRows.reduce((total, row) => total + row.captions_liked, 0);
 
@@ -866,70 +807,12 @@ const buildNewStyleReport = ({
     ),
     user_rows: userRows,
     caption_rows: captionRows,
-    like_graph: { nodes: graphNodes, edges: graphEdges, captions: graphCaptions },
+    caption_people: [...captionAccumulators.values()].map((caption) => ({
+      mapping_id: caption.mapping_id,
+      viewer_ids: [...caption.viewer_ids],
+      liker_ids: [...caption.liker_ids],
+    })),
   };
-};
-
-type TagHeatmapData = {
-  humorStyles: HeatmapTag[];
-  subjects: HeatmapTag[];
-  cells: HeatmapCell[];
-  memesByCell: Record<string, HeatmapMeme[]>;
-};
-
-/**
- * Groups caption rows by (primary humor style, image's primary subject). Sample is
- * distinct people who saw a caption, hits distinct people who liked it: the same
- * rule as this report's headline like rate.
- */
-const buildTagHeatmap = (
-  rows: NewStyleReport["caption_rows"],
-  captionsById: Map<string, CaptionSummary>,
-  tags: StudyPrimaryTags,
-): TagHeatmapData => {
-  const cells = new Map<string, HeatmapCell>();
-  const totals = { style: new Map<number, number>(), subject: new Map<number, number>() };
-  const tagById = new Map<number, HeatmapTag>();
-  const memesByCell: Record<string, HeatmapMeme[]> = {};
-
-  for (const row of rows) {
-    const style = tags.styleTagByCaption.get(row.caption_id);
-    const imageId = captionsById.get(row.caption_id)?.image_id;
-    const subject = imageId ? tags.subjectTagByImage.get(imageId) : undefined;
-    if (!style || !subject) continue;
-    tagById.set(style.id, style);
-    tagById.set(subject.id, subject);
-    const key = `${style.id}|${subject.id}`;
-    const cell = cells.get(key) ?? {
-      humor_style_tag_id: style.id,
-      subject_tag_id: subject.id,
-      captions: 0,
-      sample: 0,
-      hits: 0,
-    };
-    cell.captions += 1;
-    cell.sample += row.viewers;
-    cell.hits += row.likers;
-    cells.set(key, cell);
-    (memesByCell[key] ??= []).push({
-      id: row.mapping_id.toString(),
-      caption_text: row.caption_text,
-      image_url: row.image_url,
-      image_description: row.image_description,
-      sample: row.viewers,
-      hits: row.likers,
-    });
-    totals.style.set(style.id, (totals.style.get(style.id) ?? 0) + row.viewers);
-    totals.subject.set(subject.id, (totals.subject.get(subject.id) ?? 0) + row.viewers);
-  }
-
-  /** Most-seen tags first, so the busiest rows and columns sit top-left. */
-  const ordered = (counts: Map<number, number>) =>
-    [...counts.entries()]
-      .sort((a, b) => b[1] - a[1] || (tagById.get(a[0])?.name ?? "").localeCompare(tagById.get(b[0])?.name ?? ""))
-      .map(([id]) => tagById.get(id) as HeatmapTag);
-
-  return { humorStyles: ordered(totals.style), subjects: ordered(totals.subject), cells: [...cells.values()], memesByCell };
 };
 
 const formatPercent = (value: number | null) => {
@@ -980,12 +863,13 @@ export default async function NewStyleReportPage({
       ...voteRows.map((row) => row.profile_id),
     ]),
   ];
-  const [profilesById, imagesById, primaryTags, studentGroups] = await Promise.all([
+  const [profilesById, imagesById, demographics] = await Promise.all([
     getProfilesById(supabase, profileIds),
     getImagesById(supabase, imageIds),
-    getStudyPrimaryTags(supabase, requestedStudyId, captionIds, imageIds),
-    fetchStudentGroups(supabase),
+    fetchDemographicAnswers(supabase, profileIds),
   ]);
+  const answerOf = (profileId: string, questionId: number) =>
+    demographics.answersByProfile.get(profileId)?.get(questionId) ?? null;
   const report = buildNewStyleReport({
     study: selectedStudy,
     mappings,
@@ -994,9 +878,111 @@ export default async function NewStyleReportPage({
     captionsById,
     imagesById,
     profilesById,
-    studentGroups,
   });
-  const tagHeatmap = primaryTags ? buildTagHeatmap(report.caption_rows, captionsById, primaryTags) : null;
+
+  // Ways to split participants: each survey question alone, and each one combined with undergrad status
+  // ("SEAS · Current undergrad"). Answers or combinations with few participants are pooled into "Other answers".
+  const viewerIds = [...new Set(navigationRows.map((row) => row.profile_id))];
+  const undergradQuestion = demographics.questions.find((question) => question.id === UNDERGRAD_QUESTION_ID);
+  const groupingSources = [
+    ...(undergradQuestion
+      ? demographics.questions
+          .filter((question) => question.id !== UNDERGRAD_QUESTION_ID)
+          .map((question) => ({
+            key: `q${question.id}-q${UNDERGRAD_QUESTION_ID}`,
+            label: `${question.label} + undergrad status`,
+            description: `Groups combine "${question.text}" with "${undergradQuestion.text}"`,
+            seed: 100 + question.id,
+            single: false,
+            answerFor: (profileId: string) => {
+              const first = answerOf(profileId, question.id);
+              const second = answerOf(profileId, UNDERGRAD_QUESTION_ID);
+              return first && second ? `${first} · ${second}` : null;
+            },
+          }))
+      : []),
+    ...demographics.questions.map((question) => ({
+      key: `q${question.id}`,
+      label: question.label,
+      description: `Groups are answers to "${question.text}"`,
+      seed: question.id,
+      single: true,
+      answerFor: (profileId: string) => answerOf(profileId, question.id),
+    })),
+  ]
+    .map((source) => ({ ...source, ...bucketAnswers(viewerIds.map(source.answerFor)) }))
+    .filter((source) => source.buckets.length >= 2);
+  // School + undergrad status first (e.g. SEAS undergrads), then undergrad status alone, then the rest.
+  const groupingRank = (key: string) =>
+    key === `q4-q${UNDERGRAD_QUESTION_ID}` ? 0 : key === `q${UNDERGRAD_QUESTION_ID}` ? 1 : 2;
+  groupingSources.sort((a, b) => groupingRank(a.key) - groupingRank(b.key));
+  const groupings: DemographicGrouping[] = groupingSources.map((source) => {
+    const sizes = source.buckets.map(() => 0);
+    for (const profileId of viewerIds) {
+      const bucket = source.bucketOf(source.answerFor(profileId));
+      if (bucket !== null) sizes[bucket] = (sizes[bucket] ?? 0) + 1;
+    }
+    return { key: source.key, label: source.label, description: source.description, buckets: source.buckets, sizes };
+  });
+
+  const gapQuestions = groupingSources
+    .filter((source) => source.single)
+    .map((source) => {
+      const question = demographics.questions.find((candidate) => `q${candidate.id}` === source.key);
+      return {
+        id: source.seed,
+        label: source.label,
+        text: question?.text ?? "",
+        buckets: source.buckets,
+        result: compareLikeRates(
+          report.user_rows
+            .filter((row) => row.captions_seen > 0)
+            .map((row) => ({
+              bucket: source.bucketOf(source.answerFor(row.profile_id)),
+              liked: row.captions_liked,
+              seen: row.captions_seen,
+            })),
+          source.buckets.length,
+          source.seed,
+        ),
+      };
+    })
+    .sort((a, b) => groupingRank(`q${a.id}`) - groupingRank(`q${b.id}`));
+
+  // Every joke's like rate per group, with a chance check per joke adjusted for testing all of them.
+  const peopleByMapping = new Map(report.caption_people.map((row) => [row.mapping_id, row]));
+  const jokeRows = report.caption_rows
+    .filter((row) => row.viewers > 0)
+    .sort((a, b) => a.mapping_id - b.mapping_id);
+  const jokeResults = groupingSources.map((source) => {
+    const results = jokeRows.map((row) => {
+      const people = peopleByMapping.get(row.mapping_id);
+      const likers = new Set(people?.liker_ids ?? []);
+      return compareLikeRates(
+        (people?.viewer_ids ?? []).map((profileId) => ({
+          bucket: source.bucketOf(source.answerFor(profileId)),
+          liked: likers.has(profileId) ? 1 : 0,
+          seen: 1,
+        })),
+        source.buckets.length,
+        source.seed * 1000 + row.mapping_id,
+        1000,
+        MIN_JOKE_GROUP_VIEWERS,
+      );
+    });
+    const qValues = adjustForManyTests(results.map((result) => result.pValue));
+    return results.map((result, index) => ({ ...result, qValue: qValues[index] ?? null }));
+  });
+  const jokes: DemographicJoke[] = jokeRows.map((row, index) => ({
+    caption_id: row.caption_id,
+    order: index,
+    text: row.caption_text,
+    image_url: row.image_url,
+    image_description: row.image_description,
+    viewers: row.viewers,
+    likers: row.likers,
+    results: jokeResults.map((results) => results[index] as DemographicJoke["results"][number]),
+  }));
   const thresholdUserRows = report.user_rows.filter(
     (row) => row.navigation_events >= minUserNavigationEventsResult.value,
   );
@@ -1117,100 +1103,45 @@ export default async function NewStyleReportPage({
           </article>
         </section>
 
-        <section id="humor-tag-heatmap" className="scroll-mt-6 space-y-2">
+        <section id="joke-breakdown" className="scroll-mt-6 space-y-2">
           <div>
-            <h2 className="text-lg font-semibold">Like Rate by Humor Style × Subject</h2>
+            <h2 className="text-lg font-semibold">Which Groups Each Joke Landed With</h2>
             <p className="app-muted text-sm">
-              Rows are each caption&apos;s primary AI humor style; columns are its image&apos;s primary subject. Rate =
-              people who liked ÷ people who saw the captions in that cell, the same rule as the like rate above. Color
-              spans the lowest to highest rate among cells seen by at least {HEATMAP_MIN_VIEWERS} people. To see this
-              for one group of like-minded participants, pick a group in the{" "}
-              <a href="#like-overlap-graph" className="underline">
-                participant network
-              </a>{" "}
-              below.
-            </p>
-            {primaryTags ? (
-              <p className="app-muted text-xs">
-                Tags from run #{primaryTags.run.id} (
-                {primaryTags.run.study_id === null ? "all studies" : `study #${primaryTags.run.study_id}`},{" "}
-                {primaryTags.run.status}) · {primaryTags.run.model_name}
-              </p>
-            ) : null}
-          </div>
-          {tagHeatmap ? (
-            <HumorTagHeatmap
-              humorStyles={tagHeatmap.humorStyles}
-              subjects={tagHeatmap.subjects}
-              cells={tagHeatmap.cells}
-              metricLabel="Like rate"
-              sampleLabel="viewers"
-              hitLabel="liked"
-              studyRate={report.like_rate ?? 0}
-              minSample={HEATMAP_MIN_VIEWERS}
-              memesByCell={tagHeatmap.memesByCell}
-            />
-          ) : (
-            <p className="app-muted text-sm">
-              This study&apos;s memes haven&apos;t been tagged yet. Start a run on the{" "}
-              <Link href={`/tagging?studyId=${requestedStudyId}`} className="underline">
-                tagging page
-              </Link>
-              .
-            </p>
-          )}
-        </section>
-
-        <section id="like-overlap-graph" className="scroll-mt-6 space-y-2">
-          <div>
-            <h2 className="text-lg font-semibold">Participants by Shared Likes</h2>
-            <p className="app-muted text-sm">
-              Each dot is a participant who liked at least one caption (bigger = more likes). A line joins two
-              participants who liked the same caption(s); more shared likes = thicker line and a stronger pull
-              together, so clusters are people with similar taste.
+              Each thumbnail is a joke, placed among demographic groups: jokes every group liked about equally sit in the
+              middle, and jokes one group liked more are pulled toward that group. Bigger thumbnails were liked by more
+              people overall.
             </p>
           </div>
-          {report.like_graph.nodes.length > 1 ? (
-            <LikeOverlapGraph
-              studyId={requestedStudyId}
-              data={{
-                ...report.like_graph,
-                captions: report.like_graph.captions.map((caption) => {
-                  const style = primaryTags?.styleTagByCaption.get(caption.caption_id);
-                  const imageId = captionsById.get(caption.caption_id)?.image_id;
-                  const subject = imageId ? primaryTags?.subjectTagByImage.get(imageId) : undefined;
-                  return {
-                    ...caption,
-                    style: style?.name ?? null,
-                    subject: subject?.name ?? null,
-                    style_tag_id: style?.id ?? null,
-                    subject_tag_id: subject?.id ?? null,
-                  };
-                }),
-              }}
-              heatmapAxes={
-                tagHeatmap ? { humorStyles: tagHeatmap.humorStyles, subjects: tagHeatmap.subjects } : null
-              }
-            />
-          ) : (
-            <p className="app-muted text-sm">Fewer than two participants liked a caption in this study.</p>
-          )}
+          <DemographicJokes jokes={jokes} groupings={groupings} />
         </section>
 
-        <section id="caption-breakdown" className="scroll-mt-6 space-y-2">
+        <details id="demographic-gaps" className="scroll-mt-6 space-y-2">
+          <summary className="cursor-pointer text-lg font-semibold">Overall like rates by demographic</summary>
           <div>
-            <h2 className="text-lg font-semibold">Caption Breakdown</h2>
-            <p className="app-muted text-sm">Every caption mapped to the selected study.</p>
+            <p className="app-muted text-sm">
+              All jokes together: the like rate for each answer, and whether the gap between answers is bigger than
+              chance would produce. Overall numbers can hide jokes that split groups in opposite directions, so check
+              the jokes above too.
+            </p>
           </div>
-          {report.caption_rows.length ? (
-            <StudyNewStyleCaptionBreakdown rows={report.caption_rows} />
-          ) : (
-            <p className="app-muted text-sm">No caption mappings were found for this study.</p>
-          )}
-        </section>
+          <DemographicGaps questions={gapQuestions} />
+        </details>
 
-        <section id="user-breakdown" className="scroll-mt-6 space-y-2">
-          <div className="flex flex-wrap items-end justify-between gap-2">
+        <details id="more-study-details" className="scroll-mt-6 space-y-4">
+          <summary className="cursor-pointer text-lg font-semibold">More study details: captions and users</summary>
+          <section id="caption-breakdown" className="space-y-2">
+            <div>
+              <h2 className="text-lg font-semibold">Caption Breakdown</h2>
+              <p className="app-muted text-sm">Every caption mapped to the selected study.</p>
+            </div>
+            {report.caption_rows.length ? (
+              <StudyNewStyleCaptionBreakdown rows={report.caption_rows} />
+            ) : (
+              <p className="app-muted text-sm">No caption mappings were found for this study.</p>
+            )}
+          </section>
+
+          <section id="user-breakdown" className="space-y-2">
             <div>
               <h2 className="text-lg font-semibold">User Breakdown</h2>
               <p className="app-muted text-sm">
@@ -1218,13 +1149,13 @@ export default async function NewStyleReportPage({
                 {minUserNavigationEventsResult.value.toLocaleString()} navigation events.
               </p>
             </div>
-          </div>
-          {thresholdUserRows.length ? (
-            <StudyNewStyleUserTable rows={thresholdUserRows} />
-          ) : (
-            <p className="app-muted text-sm">No users match the current threshold.</p>
-          )}
-        </section>
+            {thresholdUserRows.length ? (
+              <StudyNewStyleUserTable rows={thresholdUserRows} />
+            ) : (
+              <p className="app-muted text-sm">No users match the current threshold.</p>
+            )}
+          </section>
+        </details>
       </section>
     </main>
   );
