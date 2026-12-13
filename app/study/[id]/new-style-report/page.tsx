@@ -2,7 +2,7 @@ import { notFound } from "next/navigation";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { DemographicGaps } from "@/components/demographic-gaps";
-import { DemographicJokes, type DemographicGrouping, type DemographicJoke } from "@/components/demographic-jokes";
+import { DemographicJokes } from "@/components/demographic-jokes";
 import { LocalStudyWindow } from "@/components/local-study-window";
 import { ReportLoadForm } from "@/components/report-load-form";
 import { StudyHeaderActions } from "@/components/study-header-actions";
@@ -14,13 +14,8 @@ import {
 } from "@/components/study-new-style-report-tables";
 import type { Database, Tables } from "@/src/types/supabase";
 import { formatDurationFromMinutes } from "@/utils/format-duration";
-import { fetchDemographicAnswers, UNDERGRAD_QUESTION_ID } from "@/utils/demographics/answers";
-import {
-  adjustForManyTests,
-  bucketAnswers,
-  compareLikeRates,
-  MIN_JOKE_GROUP_VIEWERS,
-} from "@/utils/demographics/stats";
+import { fetchDemographicAnswers } from "@/utils/demographics/answers";
+import { buildJokeAnalysis } from "@/utils/demographics/joke-analysis";
 import { createClient } from "@/utils/supabase/server";
 
 const NEW_STYLE_MIN_STUDY_ID = 7;
@@ -868,8 +863,6 @@ export default async function NewStyleReportPage({
     getImagesById(supabase, imageIds),
     fetchDemographicAnswers(supabase, profileIds),
   ]);
-  const answerOf = (profileId: string, questionId: number) =>
-    demographics.answersByProfile.get(profileId)?.get(questionId) ?? null;
   const report = buildNewStyleReport({
     study: selectedStudy,
     mappings,
@@ -880,109 +873,27 @@ export default async function NewStyleReportPage({
     profilesById,
   });
 
-  // Ways to split participants: each survey question alone, and each one combined with undergrad status
-  // ("SEAS · Current undergrad"). Answers or combinations with few participants are pooled into "Other answers".
-  const viewerIds = [...new Set(navigationRows.map((row) => row.profile_id))];
-  const undergradQuestion = demographics.questions.find((question) => question.id === UNDERGRAD_QUESTION_ID);
-  const groupingSources = [
-    ...(undergradQuestion
-      ? demographics.questions
-          .filter((question) => question.id !== UNDERGRAD_QUESTION_ID)
-          .map((question) => ({
-            key: `q${question.id}-q${UNDERGRAD_QUESTION_ID}`,
-            label: `${question.label} + undergrad status`,
-            description: `Groups combine "${question.text}" with "${undergradQuestion.text}"`,
-            seed: 100 + question.id,
-            single: false,
-            answerFor: (profileId: string) => {
-              const first = answerOf(profileId, question.id);
-              const second = answerOf(profileId, UNDERGRAD_QUESTION_ID);
-              return first && second ? `${first} · ${second}` : null;
-            },
-          }))
-      : []),
-    ...demographics.questions.map((question) => ({
-      key: `q${question.id}`,
-      label: question.label,
-      description: `Groups are answers to "${question.text}"`,
-      seed: question.id,
-      single: true,
-      answerFor: (profileId: string) => answerOf(profileId, question.id),
-    })),
-  ]
-    .map((source) => ({ ...source, ...bucketAnswers(viewerIds.map(source.answerFor)) }))
-    .filter((source) => source.buckets.length >= 2);
-  // School + undergrad status first (e.g. SEAS undergrads), then undergrad status alone, then the rest.
-  const groupingRank = (key: string) =>
-    key === `q4-q${UNDERGRAD_QUESTION_ID}` ? 0 : key === `q${UNDERGRAD_QUESTION_ID}` ? 1 : 2;
-  groupingSources.sort((a, b) => groupingRank(a.key) - groupingRank(b.key));
-  const groupings: DemographicGrouping[] = groupingSources.map((source) => {
-    const sizes = source.buckets.map(() => 0);
-    for (const profileId of viewerIds) {
-      const bucket = source.bucketOf(source.answerFor(profileId));
-      if (bucket !== null) sizes[bucket] = (sizes[bucket] ?? 0) + 1;
-    }
-    return { key: source.key, label: source.label, description: source.description, buckets: source.buckets, sizes };
-  });
-
-  const gapQuestions = groupingSources
-    .filter((source) => source.single)
-    .map((source) => {
-      const question = demographics.questions.find((candidate) => `q${candidate.id}` === source.key);
-      return {
-        id: source.seed,
-        label: source.label,
-        text: question?.text ?? "",
-        buckets: source.buckets,
-        result: compareLikeRates(
-          report.user_rows
-            .filter((row) => row.captions_seen > 0)
-            .map((row) => ({
-              bucket: source.bucketOf(source.answerFor(row.profile_id)),
-              liked: row.captions_liked,
-              seen: row.captions_seen,
-            })),
-          source.buckets.length,
-          source.seed,
-        ),
-      };
-    })
-    .sort((a, b) => groupingRank(`q${a.id}`) - groupingRank(`q${b.id}`));
-
-  // Every joke's like rate per group, with a chance check per joke adjusted for testing all of them.
+  // Every joke's like rate per demographic group (and all jokes together per survey question).
   const peopleByMapping = new Map(report.caption_people.map((row) => [row.mapping_id, row]));
-  const jokeRows = report.caption_rows
-    .filter((row) => row.viewers > 0)
-    .sort((a, b) => a.mapping_id - b.mapping_id);
-  const jokeResults = groupingSources.map((source) => {
-    const results = jokeRows.map((row) => {
-      const people = peopleByMapping.get(row.mapping_id);
-      const likers = new Set(people?.liker_ids ?? []);
-      return compareLikeRates(
-        (people?.viewer_ids ?? []).map((profileId) => ({
-          bucket: source.bucketOf(source.answerFor(profileId)),
-          liked: likers.has(profileId) ? 1 : 0,
-          seen: 1,
-        })),
-        source.buckets.length,
-        source.seed * 1000 + row.mapping_id,
-        1000,
-        MIN_JOKE_GROUP_VIEWERS,
-      );
-    });
-    const qValues = adjustForManyTests(results.map((result) => result.pValue));
-    return results.map((result, index) => ({ ...result, qValue: qValues[index] ?? null }));
+  const { groupings, jokes, gapQuestions } = buildJokeAnalysis({
+    demographics,
+    participantIds: [...new Set(navigationRows.map((row) => row.profile_id))],
+    audiences: [...report.caption_rows]
+      .sort((a, b) => a.mapping_id - b.mapping_id)
+      .map((row) => ({
+        caption_id: row.caption_id,
+        text: row.caption_text,
+        image_url: row.image_url,
+        image_description: row.image_description,
+        viewer_ids: peopleByMapping.get(row.mapping_id)?.viewer_ids ?? [],
+        liker_ids: peopleByMapping.get(row.mapping_id)?.liker_ids ?? [],
+      })),
+    people: report.user_rows.map((row) => ({
+      profile_id: row.profile_id,
+      seen: row.captions_seen,
+      liked: row.captions_liked,
+    })),
   });
-  const jokes: DemographicJoke[] = jokeRows.map((row, index) => ({
-    caption_id: row.caption_id,
-    order: index,
-    text: row.caption_text,
-    image_url: row.image_url,
-    image_description: row.image_description,
-    viewers: row.viewers,
-    likers: row.likers,
-    results: jokeResults.map((results) => results[index] as DemographicJoke["results"][number]),
-  }));
   const thresholdUserRows = report.user_rows.filter(
     (row) => row.navigation_events >= minUserNavigationEventsResult.value,
   );

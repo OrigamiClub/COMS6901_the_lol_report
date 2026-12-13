@@ -2,7 +2,7 @@ import Link from "next/link";
 
 export type AiTagMenuItem = { title: string; description: string; href: string | null };
 
-/** AI meme tagging pages (humor tags, Writing for Sidechat, the tagging admin) gathered in one dropdown. */
+/** AI meme tagging pages (humor tags, the tagging admin) gathered in one dropdown. */
 export function AiTagMenu({ items, label = "AI tag tools" }: { items: AiTagMenuItem[]; label?: string }) {
   return (
     <details className="group">

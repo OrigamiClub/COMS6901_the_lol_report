@@ -18,6 +18,8 @@ export const OTHER_BUCKET = "Other answers";
 export const MIN_JOKE_GROUP_VIEWERS = 5;
 /** Per joke: gaps are called "likely real" when the adjusted p-value (q) is under this. */
 export const JOKE_Q_THRESHOLD = 0.1;
+/** Shuffling stops early once this many shuffles produce a spread at least as large as the real one. */
+const EARLY_STOP_MATCHES = 20;
 /** Shuffles used for the chance checks. */
 export const PERMUTATIONS = 2000;
 /** A gap is called "unlikely to be chance" when shuffled answers produce one as big less often than this. */
@@ -35,13 +37,6 @@ const seededRandom = (seed: number) => {
   };
 };
 
-const shuffleInPlace = <T,>(items: T[], random: () => number) => {
-  for (let index = items.length - 1; index > 0; index -= 1) {
-    const other = Math.floor(random() * (index + 1));
-    [items[index], items[other]] = [items[other] as T, items[index] as T];
-  }
-  return items;
-};
 
 /**
  * The answer groups to compare for one question: answers with enough people keep their own group
@@ -103,23 +98,31 @@ export const compareLikeRates = (
   const seen = answered.reduce((sum, person) => sum + person.seen, 0);
   const overall = seen > 0 ? liked / seen : 0;
 
-  const spread = (labels: number[]) => {
-    const likedBy = new Array<number>(bucketCount).fill(0);
-    const seenBy = new Array<number>(bucketCount).fill(0);
-    answered.forEach((person, index) => {
+  // Typed arrays reused across shuffles: this runs thousands of times per joke and grouping.
+  const likedOf = Float64Array.from(answered, (person) => person.liked);
+  const seenOf = Float64Array.from(answered, (person) => person.seen);
+  const likedBy = new Float64Array(bucketCount);
+  const seenBy = new Float64Array(bucketCount);
+  const spread = (labels: Int32Array) => {
+    likedBy.fill(0);
+    seenBy.fill(0);
+    for (let index = 0; index < labels.length; index += 1) {
       const bucket = labels[index] as number;
-      likedBy[bucket] = (likedBy[bucket] as number) + person.liked;
-      seenBy[bucket] = (seenBy[bucket] as number) + person.seen;
-    });
+      likedBy[bucket] = (likedBy[bucket] as number) + (likedOf[index] as number);
+      seenBy[bucket] = (seenBy[bucket] as number) + (seenOf[index] as number);
+    }
     let total = 0;
     for (let bucket = 0; bucket < bucketCount; bucket += 1) {
       const groupSeen = seenBy[bucket] as number;
-      if (groupSeen > 0) total += groupSeen * ((likedBy[bucket] as number) / groupSeen - overall) ** 2;
+      if (groupSeen > 0) {
+        const difference = (likedBy[bucket] as number) / groupSeen - overall;
+        total += groupSeen * difference * difference;
+      }
     }
     return total;
   };
 
-  const labels = answered.map((person) => person.bucket as number);
+  const labels = Int32Array.from(answered, (person) => person.bucket as number);
   const rows: LikeRateRow[] = [];
   for (let bucket = 0; bucket < bucketCount; bucket += 1) {
     const members = allAnswered.filter((person) => person.bucket === bucket);
@@ -135,10 +138,21 @@ export const compareLikeRates = (
 
   const observed = spread(labels);
   const random = seededRandom(seed);
-  const shuffled = [...labels];
+  const shuffled = Int32Array.from(labels);
   let asLarge = 0;
   for (let round = 0; round < permutations; round += 1) {
-    if (spread(shuffleInPlace(shuffled, random)) >= observed - 1e-12) asLarge += 1;
+    for (let index = shuffled.length - 1; index > 0; index -= 1) {
+      const other = Math.floor(random() * (index + 1));
+      const kept = shuffled[index] as number;
+      shuffled[index] = shuffled[other] as number;
+      shuffled[other] = kept;
+    }
+    if (spread(shuffled) >= observed - 1e-12) asLarge += 1;
+    // Sequential stopping (Besag–Clifford): once enough shuffles match the real spread, p is clearly large and
+    // more shuffles only refine a number nobody acts on.
+    if (asLarge >= EARLY_STOP_MATCHES) {
+      return { rows, overall, answered: allAnswered.length, gap, pValue: asLarge / (round + 1) };
+    }
   }
   return { rows, overall, answered: allAnswered.length, gap, pValue: (asLarge + 1) / (permutations + 1) };
 };

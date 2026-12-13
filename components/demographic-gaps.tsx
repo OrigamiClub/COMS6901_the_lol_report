@@ -129,7 +129,8 @@ export function DemographicGaps({ questions: allQuestions }: { questions: Demogr
             &ldquo;Other answers&rdquo;; people who skipped a question are left out of it.
           </li>
           <li>
-            <strong>Chance check:</strong> the same answers are reassigned to the same people at random 2,000 times. The
+            <strong>Chance check:</strong> the same answers are reassigned to the same people at random up to 2,000 times
+            (stopping early once 20 shuffles match the real spread). The
             p-value is the share of shuffles whose spread between answer groups (each group&apos;s squared distance from
             the overall rate, weighted by captions seen) is at least as large as the real one. &ldquo;Clear gap&rdquo;
             means under {SIGNIFICANCE}.

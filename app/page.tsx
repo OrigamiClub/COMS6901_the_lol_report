@@ -114,11 +114,6 @@ export default async function Home({ searchParams }: HomeProps) {
       href: latestStudyId ? `/study/${latestStudyId}/humor-tags` : null,
     },
     {
-      title: "Writing for Sidechat",
-      description: "What undergrads upvote, by AI tag",
-      href: "/reports/sidechat",
-    },
-    {
       title: "AI meme tagging",
       description: "Tag memes by humor style and subject",
       href: "/tagging",
@@ -143,6 +138,21 @@ export default async function Home({ searchParams }: HomeProps) {
               newStyleMinStudyId={NEW_STYLE_MIN_STUDY_ID}
             />
           </header>
+
+          <Link
+            href="/reports/sidechat"
+            className="app-card flex flex-wrap items-center justify-between gap-3 rounded-xl p-5 transition hover:-translate-y-0.5"
+          >
+            <div className="max-w-2xl">
+              <p className="app-kicker text-xs font-semibold uppercase tracking-[0.24em]">For meme makers</p>
+              <h2 className="mt-1 text-xl font-semibold">Writing for Sidechat</h2>
+              <p className="app-muted mt-1 text-sm">
+                Combine studies to see which jokes landed with which groups of students, with a copy button for drafting
+                memes with a chatbot.
+              </p>
+            </div>
+            <span className="app-button rounded-lg px-3 py-2 text-sm font-medium">Open report</span>
+          </Link>
 
           {featuredStudy ? (
             <DashboardStudyCard
