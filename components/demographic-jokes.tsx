@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { forceCollide, forceSimulation, forceX, forceY, type SimulationNodeDatum } from "d3-force";
 
 import { CopyToClipboardButton } from "@/components/copy-to-clipboard-button";
@@ -105,12 +105,21 @@ const SORT_OPTIONS: { value: SortKey; label: string }[] = [
 ];
 
 const INITIAL_JOKES = 12;
-/** Radius of the ring that stands for a 50-point gap; group anchors sit just outside it. */
-const RING_RADIUS = 260;
-const ANCHOR_RADIUS = RING_RADIUS + 48;
-/** Room around the anchors for group labels; the drawing is square. */
-const LABEL_MARGIN = 150;
-const VIEW_HALF = ANCHOR_RADIUS + LABEL_MARGIN;
+/**
+ * The map fills its panel: a wide rectangle whose shape follows the panel. Vertically, the ring that stands for a
+ * 50-point gap has radius RING_RADIUS; horizontally it stretches into an oval to use the extra width.
+ */
+const RING_RADIUS = 240;
+/** Group hearts sit this far outside the 50-point ring. */
+const ANCHOR_GAP = 44;
+const ANCHOR_RADIUS = RING_RADIUS + ANCHOR_GAP;
+/** Room above and below the top and bottom group labels. */
+const VIEW_HALF_Y = ANCHOR_RADIUS + 64;
+/** Room beside the left and right group hearts for their labels (labels wrap at MAX_LABEL_LINE_CHARS). */
+const SIDE_LABEL_MARGIN = 150;
+/** Panel width ÷ height is kept in this range (narrow screens scroll sideways instead). */
+const [MIN_ASPECT, MAX_ASPECT] = [1.2, 2.2];
+const DEFAULT_ASPECT = 1.6;
 /** A gap this big (highest minus lowest group) puts a meme on the outer ring. */
 const FULL_GAP = 0.5;
 const GUIDE_GAPS = [0.1, 0.25, 0.5];
@@ -119,10 +128,15 @@ const SHRINK_VIEWERS = 5;
 const LAYOUT_TICKS = 200;
 const MAX_LABEL_LINE_CHARS = 15;
 /** Half the side of a joke's thumbnail, for the least and most liked jokes. */
-const MIN_THUMB_HALF = 15;
+const MIN_THUMB_HALF = 11;
 /** A joke this far from the middle (as a gap between groups) gets its groups' full color; nearer the middle fades to gray. */
 const FULL_COLOR_GAP = 0.25;
-const MAX_THUMB_HALF = 30;
+const MAX_THUMB_HALF = 38;
+/**
+ * Popularity contrast: the 0–1 log-odds position is raised to this power, so middling jokes stay small and dim and
+ * only the best-liked ones grow large and vivid.
+ */
+const POPULARITY_SHARPNESS = 1.8;
 
 const formatPercent = (value: number) => `${Math.round(value * 100)}%`;
 
@@ -165,6 +179,18 @@ const stretchRates = (rates: number[]) => {
   };
 };
 const rateOf = (joke: DemographicJoke) => (joke.viewers > 0 ? joke.likers / joke.viewers : 0);
+/**
+ * Border width from the chance check's adjusted value: hairline when the gap is plainly chance (q ≥ 0.5),
+ * thickest when it is very unlikely to be chance (q ≤ 0.01), on a log scale in between. "Likely real" (q < 0.1)
+ * lands a bit past the middle.
+ */
+const evidenceWidth = (result: DemographicJoke["results"][number] | undefined, thin: number, thick: number) => {
+  const q = result?.qValue;
+  if (q === null || q === undefined) return thin;
+  const [weak, strong] = [Math.log10(0.5), Math.log10(0.01)];
+  const t = Math.min(Math.max((Math.log10(Math.max(q, 1e-6)) - weak) / (strong - weak), 0), 1);
+  return thin + (thick - thin) * t;
+};
 const isLikelyReal = (result: DemographicJoke["results"][number] | undefined) =>
   result?.qValue !== null && result?.qValue !== undefined && result.qValue < JOKE_Q_THRESHOLD;
 
@@ -223,6 +249,31 @@ export function DemographicJokes({
   const [hoveredJoke, setHoveredJoke] = useState<number | null>(null);
   const [selectedGroup, setSelectedGroup] = useState<number | null>(null);
   const [hoveredGroup, setHoveredGroup] = useState<number | null>(null);
+  const hasItems = jokes.length > 0;
+  /** Width ÷ height of the map panel, so the drawing fills it exactly. */
+  const [aspect, setAspect] = useState(DEFAULT_ASPECT);
+  const mapPanel = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const panel = mapPanel.current;
+    if (!panel) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry?.contentRect ?? { width: 0, height: 0 };
+      if (width <= 0 || height <= 0) return;
+      // Rounded so small resizes don't re-run the layout.
+      const next = Math.round(Math.min(Math.max(width / height, MIN_ASPECT), MAX_ASPECT) * 10) / 10;
+      setAspect((current) => (current === next ? current : next));
+    });
+    observer.observe(panel);
+    return () => observer.disconnect();
+    // Re-attach if the map panel appears later (e.g. after switching from an empty view).
+  }, [hasItems]);
+  /** Drawing size in SVG units and the oval's horizontal radius for a 50-point gap. */
+  const frame = useMemo(() => {
+    const halfX = VIEW_HALF_Y * aspect;
+    // Side labels always keep SIDE_LABEL_MARGIN, so they never run off the panel.
+    const ringX = Math.max(halfX - SIDE_LABEL_MARGIN - ANCHOR_GAP, 180);
+    return { halfX, halfY: VIEW_HALF_Y, ringX, ringY: RING_RADIUS };
+  }, [aspect]);
   /** Cards showing every group instead of just the most and least keen. */
   const [expandedCards, setExpandedCards] = useState<Set<string>>(() => new Set());
   const grouping = groupings[groupingIndex] ?? null;
@@ -268,6 +319,7 @@ export function DemographicJokes({
       }),
     );
     const sizeScale = stretchRates(jokes.map(rateOf)).scale;
+    const thumbBoost = Math.min(Math.max(Math.sqrt(frame.ringX / frame.ringY), 1), 1.3);
     const nodes: MemeNode[] = jokes.map((joke, index) => {
       const rates = groupRates[index] ?? [];
       const valid = rates.flatMap((rate, bucket) => (rate ? [{ bucket, rate: rate.shrunk }] : []));
@@ -285,9 +337,11 @@ export function DemographicJokes({
         y += (entry.rate - mean) * direction.y;
       }
       const distance = Math.hypot(x, y);
-      const scale = distance > 0 ? (Math.min(distance / FULL_GAP, 1) * RING_RADIUS) / distance : 0;
-      // Least-liked joke gets the smallest thumbnail, most-liked the largest (log-odds in between).
-      const half = MIN_THUMB_HALF + (MAX_THUMB_HALF - MIN_THUMB_HALF) * sizeScale(rateOf(joke));
+      const scale = distance > 0 ? Math.min(distance / FULL_GAP, 1) / distance : 0;
+      // Least-liked joke gets the smallest thumbnail, most-liked the largest (log-odds in between); a wider panel
+      // has more room, so thumbnails grow with it.
+      const popularity = sizeScale(rateOf(joke)) ** POPULARITY_SHARPNESS;
+      const half = (MIN_THUMB_HALF + (MAX_THUMB_HALF - MIN_THUMB_HALF) * popularity) * thumbBoost;
       // Border: blend of the groups that liked it more than average, weighted by how much more; gray in the middle.
       const color = blendColors(
         valid.map((entry) => ({
@@ -298,14 +352,14 @@ export function DemographicJokes({
       );
       return {
         joke: index,
-        targetX: x * scale,
-        targetY: y * scale,
-        x: x * scale,
-        y: y * scale,
+        targetX: x * scale * frame.ringX,
+        targetY: y * scale * frame.ringY,
+        x: x * scale * frame.ringX,
+        y: y * scale * frame.ringY,
         half,
         color,
         lift: rates.map((rate) => (rate ? rate.shrunk - mean : null)),
-        liked: sizeScale(rateOf(joke)),
+        liked: popularity,
       };
     });
     forceSimulation(nodes)
@@ -318,18 +372,24 @@ export function DemographicJokes({
       )
       .stop()
       .tick(LAYOUT_TICKS);
+    // Never let a thumbnail (or its label underneath) run off the panel.
+    for (const node of nodes) {
+      const [maxX, maxY] = [frame.halfX - node.half - 6, frame.halfY - node.half - 22];
+      node.x = Math.min(Math.max(node.x ?? 0, -maxX), maxX);
+      node.y = Math.min(Math.max(node.y ?? 0, -frame.halfY + node.half + 22), maxY);
+    }
     const anchors = [...directions].map(([bucket, direction]) => ({
       bucket,
-      x: direction.x * ANCHOR_RADIUS,
+      x: direction.x * (frame.ringX + ANCHOR_GAP),
       y: direction.y * ANCHOR_RADIUS,
       lines: wrapLabel(grouping?.buckets[bucket] ?? "", MAX_LABEL_LINE_CHARS),
-      labelX: direction.x * (ANCHOR_RADIUS + 22),
+      labelX: direction.x * (frame.ringX + ANCHOR_GAP + 22),
       labelY: direction.y * (ANCHOR_RADIUS + 22),
       anchor: (Math.abs(direction.x) < 0.45 ? "middle" : direction.x > 0 ? "start" : "end") as
         "middle" | "start" | "end",
     }));
     return { nodes, anchors };
-  }, [jokes, grouping, groupRates, isTags]);
+  }, [jokes, grouping, groupRates, isTags, frame]);
 
   if (!grouping || jokes.length === 0) {
     return <p className="app-muted text-sm">No jokes with demographic answers to compare yet.</p>;
@@ -605,7 +665,7 @@ export function DemographicJokes({
         <strong>
           {likelyReal === 0
             ? `No ${isTags ? "tag" : "joke"} is liked by one group clearly more than chance would explain.`
-            : `${likelyReal} of ${jokes.length} ${noun} went over clearly differently between these groups (thick solid borders).`}
+            : `${likelyReal} of ${jokes.length} ${noun} went over clearly differently between these groups (thickest borders).`}
         </strong>{" "}
         <span className="app-muted">
           {grouping.description}
@@ -643,302 +703,307 @@ export function DemographicJokes({
       </div>
 
       <p className="app-muted text-xs sm:hidden">Swipe sideways inside the panel to see the whole map.</p>
-      {/* Square, as large as fits the screen height; on narrow screens it keeps a minimum size and scrolls sideways. */}
-      <div className="app-table-shell mx-auto aspect-square min-h-[34rem] w-full max-w-[min(100%,56rem,85vh)] overflow-x-auto overflow-y-hidden rounded-xl">
-        <svg
-          viewBox={`${-VIEW_HALF} ${-VIEW_HALF} ${2 * VIEW_HALF} ${2 * VIEW_HALF}`}
-          className="block h-full w-full min-w-[34rem]"
-          role="img"
-          aria-label={`Map of ${jokes.length} ${noun} among ${grouping.buckets.length} groups (${grouping.label}). Jokes near the middle were liked about equally by every group; jokes toward a group were liked more by it. The joke cards below list the same numbers.`}
-          onClick={() => {
-            setSelectedJoke(null);
-            setSelectedGroup(null);
-          }}
-        >
-          <g aria-hidden="true">
-            {GUIDE_GAPS.map((gap) => (
-              <g key={gap}>
-                <circle
-                  r={(gap / FULL_GAP) * RING_RADIUS}
-                  fill="none"
-                  style={{ stroke: "var(--muted)" }}
-                  strokeOpacity={0.35}
-                  strokeDasharray="3 4"
-                />
-                <text
-                  x={4}
-                  y={-(gap / FULL_GAP) * RING_RADIUS - 3}
-                  fontSize={9}
-                  style={{ fill: "var(--muted)" }}
-                  className="select-none"
-                >
-                  {Math.round(gap * 100)} pt gap
-                </text>
-              </g>
-            ))}
-          </g>
-          <g>
-            {layout.nodes.flatMap((node) =>
-              layout.anchors.map((anchor) => {
-                const rate = groupRates[node.joke]?.[anchor.bucket];
-                if (!rate) return null;
-                const emphasized =
-                  focusJoke !== null
-                    ? focusJoke === node.joke
-                    : activeGroup !== null
-                      ? activeGroup === anchor.bucket
-                      : false;
-                const anySelection = focusJoke !== null || activeGroup !== null;
-                const glow = activeGroup === anchor.bucket ? (groupGlow?.[node.joke] ?? 0) : 1;
-                return (
-                  <line
-                    key={`${node.joke}-${anchor.bucket}`}
-                    x1={node.x}
-                    y1={node.y}
-                    x2={anchor.x}
-                    y2={anchor.y}
-                    style={{
-                      stroke: emphasized ? answerColor(anchor.bucket) : "var(--muted)",
-                    }}
-                    strokeOpacity={anySelection ? (emphasized ? 0.1 + 0.75 * glow : 0.03) : 0.1}
-                    strokeWidth={0.5 + 6.5 * lineScale.scale(rate.raw)}
-                    strokeLinecap="round"
+      {/* Full width and a bit shorter than the screen; the drawing matches the panel's shape so it fills it. On
+          narrow screens it keeps a minimum width and scrolls sideways. */}
+      <div className="app-table-shell w-full overflow-x-auto overflow-y-hidden rounded-xl">
+        <div ref={mapPanel} className="h-[min(72vh,42rem)] min-h-[28rem] w-full min-w-[40rem]">
+          <svg
+            viewBox={`${-frame.halfX} ${-frame.halfY} ${2 * frame.halfX} ${2 * frame.halfY}`}
+            preserveAspectRatio="xMidYMid meet"
+            className="block h-full w-full"
+            role="img"
+            aria-label={`Map of ${jokes.length} ${noun} among ${grouping.buckets.length} groups (${grouping.label}). Jokes near the middle were liked about equally by every group; jokes toward a group were liked more by it. The joke cards below list the same numbers.`}
+            onClick={() => {
+              setSelectedJoke(null);
+              setSelectedGroup(null);
+            }}
+          >
+            <g aria-hidden="true">
+              {GUIDE_GAPS.map((gap) => (
+                <g key={gap}>
+                  <ellipse
+                    rx={(gap / FULL_GAP) * frame.ringX}
+                    ry={(gap / FULL_GAP) * frame.ringY}
+                    fill="none"
+                    style={{ stroke: "var(--muted)" }}
+                    strokeOpacity={0.35}
+                    strokeDasharray="3 4"
                   />
-                );
-              }),
-            )}
-          </g>
-          {focusJoke !== null ? (
-            // For the joke in focus: a heart on each group's line if that group liked it more than the groups'
-            // average, a sad face if less; bigger = further from the average.
-            <g className="pointer-events-none">
-              {layout.anchors.map((anchor) => {
-                const node = layout.nodes[focusJoke];
-                const lift = node?.lift[anchor.bucket];
-                if (!node || lift === null || lift === undefined) return null;
-                const size = 0.6 + Math.min(Math.abs(lift) / 0.2, 1) * 0.6;
-                return (
-                  <g
-                    key={anchor.bucket}
-                    transform={`translate(${((node.x ?? 0) + anchor.x) / 2} ${((node.y ?? 0) + anchor.y) / 2}) scale(${size})`}
+                  <text
+                    x={4}
+                    y={-(gap / FULL_GAP) * frame.ringY - 3}
+                    fontSize={9}
+                    style={{ fill: "var(--muted)" }}
+                    className="select-none"
                   >
-                    <HeartShape color={answerColor(anchor.bucket)} sad={lift < 0} />
-                  </g>
-                );
-              })}
-            </g>
-          ) : null}
-          <g>
-            {layout.anchors.map((anchor) => (
-              <g
-                key={anchor.bucket}
-                className="cursor-pointer"
-                onMouseEnter={() => setHoveredGroup(anchor.bucket)}
-                onMouseLeave={() => setHoveredGroup(null)}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  selectGroup(anchor.bucket);
-                }}
-              >
-                <g
-                  transform={`translate(${anchor.x} ${anchor.y}) scale(${activeGroup === anchor.bucket ? 1.6 : 1.25})`}
-                  opacity={activeGroup === null || activeGroup === anchor.bucket ? 1 : 0.35}
-                >
-                  <HeartShape color={answerColor(anchor.bucket)} />
+                    {Math.round(gap * 100)} pt gap
+                  </text>
                 </g>
-                <text
-                  x={anchor.labelX}
-                  y={anchor.labelY}
-                  textAnchor={anchor.anchor}
-                  dominantBaseline="middle"
-                  fontSize={12}
-                  fontWeight={600}
-                  style={{
-                    fill: "var(--foreground)",
-                    paintOrder: "stroke",
-                    stroke: "var(--background)",
-                    strokeWidth: 3,
-                  }}
-                  className="pointer-events-none select-none"
-                >
-                  {anchor.lines.map((line, index) => (
-                    <tspan key={index} x={anchor.labelX} dy={index === 0 ? (anchor.lines.length > 1 ? -7 : 0) : 14}>
-                      {line}
-                    </tspan>
-                  ))}
-                </text>
+              ))}
+            </g>
+            <g>
+              {layout.nodes.flatMap((node) =>
+                layout.anchors.map((anchor) => {
+                  const rate = groupRates[node.joke]?.[anchor.bucket];
+                  if (!rate) return null;
+                  const emphasized =
+                    focusJoke !== null
+                      ? focusJoke === node.joke
+                      : activeGroup !== null
+                        ? activeGroup === anchor.bucket
+                        : false;
+                  const anySelection = focusJoke !== null || activeGroup !== null;
+                  const glow = activeGroup === anchor.bucket ? (groupGlow?.[node.joke] ?? 0) : 1;
+                  return (
+                    <line
+                      key={`${node.joke}-${anchor.bucket}`}
+                      x1={node.x}
+                      y1={node.y}
+                      x2={anchor.x}
+                      y2={anchor.y}
+                      style={{
+                        stroke: emphasized ? answerColor(anchor.bucket) : "var(--muted)",
+                      }}
+                      strokeOpacity={anySelection ? (emphasized ? 0.1 + 0.75 * glow : 0.03) : 0.1}
+                      strokeWidth={0.5 + 6.5 * lineScale.scale(rate.raw)}
+                      strokeLinecap="round"
+                    />
+                  );
+                }),
+              )}
+            </g>
+            {focusJoke !== null ? (
+              // For the joke in focus: a heart on each group's line if that group liked it more than the groups'
+              // average, a sad face if less; bigger = further from the average.
+              <g className="pointer-events-none">
+                {layout.anchors.map((anchor) => {
+                  const node = layout.nodes[focusJoke];
+                  const lift = node?.lift[anchor.bucket];
+                  if (!node || lift === null || lift === undefined) return null;
+                  const size = 0.6 + Math.min(Math.abs(lift) / 0.2, 1) * 0.6;
+                  return (
+                    <g
+                      key={anchor.bucket}
+                      transform={`translate(${((node.x ?? 0) + anchor.x) / 2} ${((node.y ?? 0) + anchor.y) / 2}) scale(${size})`}
+                    >
+                      <HeartShape color={answerColor(anchor.bucket)} sad={lift < 0} />
+                    </g>
+                  );
+                })}
               </g>
-            ))}
-          </g>
-          <g>
-            {layout.nodes.map((node) => {
-              const joke = jokes[node.joke] as DemographicJoke;
-              const isFocus = focusJoke === node.joke;
-              const glow = groupGlow?.[node.joke] ?? null;
-              const dimmed = focusJoke !== null && !isFocus;
-              const nodeOpacity = dimmed ? 0.3 : glow !== null ? 0.15 + 0.85 * glow : 1;
-              // Brightness and color fade with overall likes, on top of size: well-liked jokes pop, flops look faded.
-              const shade = { filter: `brightness(${0.62 + 0.38 * node.liked}) saturate(${0.3 + 0.7 * node.liked})` };
-              const groupLift = activeGroup !== null ? (node.lift[activeGroup] ?? null) : null;
-              return (
+            ) : null}
+            <g>
+              {layout.anchors.map((anchor) => (
                 <g
-                  key={joke.caption_id}
-                  transform={`translate(${node.x ?? 0} ${node.y ?? 0})`}
+                  key={anchor.bucket}
                   className="cursor-pointer"
-                  onMouseEnter={() => setHoveredJoke(node.joke)}
-                  onMouseLeave={() => setHoveredJoke(null)}
+                  onMouseEnter={() => setHoveredGroup(anchor.bucket)}
+                  onMouseLeave={() => setHoveredGroup(null)}
                   onClick={(event) => {
                     event.stopPropagation();
-                    setSelectedGroup(null);
-                    setSelectedJoke((current) => (current === node.joke ? null : node.joke));
+                    selectGroup(anchor.bucket);
                   }}
                 >
-                  <rect
-                    x={-node.half - 4}
-                    y={-node.half - 4}
-                    width={2 * node.half + 8}
-                    height={2 * node.half + 20}
-                    fill="transparent"
-                  />
-                  {glow !== null && activeGroup !== null ? (
-                    // Halo in the active group's color, strongest for the jokes closest to it.
-                    isTags ? (
-                      <circle
-                        r={node.half + 6}
-                        fill="none"
-                        style={{ stroke: answerColor(activeGroup) }}
-                        strokeOpacity={glow}
-                        strokeWidth={2 + 4 * glow}
-                      />
-                    ) : (
-                      <rect
-                        x={-node.half - 6}
-                        y={-node.half - 6}
-                        width={2 * node.half + 12}
-                        height={2 * node.half + 12}
-                        rx={8}
-                        fill="none"
-                        style={{ stroke: answerColor(activeGroup) }}
-                        strokeOpacity={glow}
-                        strokeWidth={2 + 4 * glow}
-                      />
-                    )
-                  ) : null}
-                  {groupLift !== null && activeGroup !== null ? (
-                    // Above the thumbnail, never on it: heart = this group liked it more than the groups' average.
-                    <g
-                      transform={`translate(0 ${-node.half - 14}) scale(0.55)`}
-                      opacity={0.35 + 0.65 * (glow ?? 1)}
-                      className="pointer-events-none"
-                    >
-                      <HeartShape color={answerColor(activeGroup)} sad={groupLift < 0} />
-                    </g>
-                  ) : null}
-                  {isTags ? (
-                    <g opacity={nodeOpacity}>
-                      {isFocus ? (
-                        <circle
-                          r={node.half + 4}
-                          fill="none"
-                          style={{ stroke: "var(--foreground)" }}
-                          strokeWidth={1.5}
-                        />
-                      ) : null}
-                      <circle
-                        r={node.half}
-                        style={{
-                          // Better-liked tags get a stronger fill, so brightness tracks overall likes as size does.
-                          fill: `color-mix(in oklab, var(--foreground) ${Math.round(4 + 18 * node.liked)}%, var(--background))`,
-                          stroke: node.color,
-                        }}
-                        strokeWidth={isLikelyReal(joke.results[groupingIndex]) ? 5 : 3}
-                        strokeDasharray={isLikelyReal(joke.results[groupingIndex]) ? undefined : "5 3"}
-                      />
-                      <text
-                        textAnchor="middle"
-                        dominantBaseline="central"
-                        fontSize={10}
-                        fontWeight={600}
-                        style={{ fill: "var(--foreground)" }}
-                        className="pointer-events-none select-none"
-                      >
-                        {formatPercent(rateOf(joke))}
-                      </text>
-                    </g>
-                  ) : (
-                    <g opacity={nodeOpacity}>
-                      {/* The whole image is shown (no cropping); the border color carries the group signal. */}
-                      {isFocus ? (
-                        <rect
-                          x={-node.half - 4}
-                          y={-node.half - 4}
-                          width={2 * node.half + 8}
-                          height={2 * node.half + 8}
-                          rx={6}
-                          fill="none"
-                          style={{ stroke: "var(--foreground)" }}
-                          strokeWidth={1.5}
-                        />
-                      ) : null}
-                      <rect
-                        x={-node.half}
-                        y={-node.half}
-                        width={2 * node.half}
-                        height={2 * node.half}
-                        rx={4}
-                        style={{
-                          fill: "var(--background)",
-                          stroke: node.color,
-                        }}
-                        strokeWidth={isLikelyReal(joke.results[groupingIndex]) ? 4 : 2.5}
-                        strokeDasharray={isLikelyReal(joke.results[groupingIndex]) ? undefined : "5 3"}
-                      />
-                      {joke.image_url ? (
-                        <image
-                          href={joke.image_url}
-                          x={-node.half + 2.5}
-                          y={-node.half + 2.5}
-                          width={2 * node.half - 5}
-                          height={2 * node.half - 5}
-                          preserveAspectRatio="xMidYMid meet"
-                          style={shade}
-                        />
-                      ) : null}
-                    </g>
-                  )}
+                  <g
+                    transform={`translate(${anchor.x} ${anchor.y}) scale(${activeGroup === anchor.bucket ? 1.6 : 1.25})`}
+                    opacity={activeGroup === null || activeGroup === anchor.bucket ? 1 : 0.35}
+                  >
+                    <HeartShape color={answerColor(anchor.bucket)} />
+                  </g>
                   <text
-                    y={node.half + 10}
-                    textAnchor="middle"
-                    dominantBaseline="central"
-                    fontSize={9}
+                    x={anchor.labelX}
+                    y={anchor.labelY}
+                    textAnchor={anchor.anchor}
+                    dominantBaseline="middle"
+                    fontSize={12}
                     fontWeight={600}
                     style={{
                       fill: "var(--foreground)",
                       paintOrder: "stroke",
                       stroke: "var(--background)",
-                      strokeWidth: 2.5,
-                      opacity: dimmed ? 0.4 : glow !== null ? 0.25 + 0.75 * glow : 1,
+                      strokeWidth: 3,
                     }}
                     className="pointer-events-none select-none"
                   >
-                    {isTags
-                      ? wrapLabel(joke.text, MAX_LABEL_LINE_CHARS).map((line, index) => (
-                          <tspan key={index} x={0} dy={index === 0 ? 0 : 11}>
-                            {line}
-                          </tspan>
-                        ))
-                      : joke.order + 1}
+                    {anchor.lines.map((line, index) => (
+                      <tspan key={index} x={anchor.labelX} dy={index === 0 ? (anchor.lines.length > 1 ? -7 : 0) : 14}>
+                        {line}
+                      </tspan>
+                    ))}
                   </text>
-                  <title>
-                    {isTags
-                      ? `${joke.text}: ${joke.joke_count ?? 0} jokes, ${formatPercent(rateOf(joke))} of views liked`
-                      : `#${joke.order + 1}: ${joke.text} (${formatPercent(rateOf(joke))} liked)`}
-                  </title>
                 </g>
-              );
-            })}
-          </g>
-        </svg>
+              ))}
+            </g>
+            <g>
+              {layout.nodes.map((node) => {
+                const joke = jokes[node.joke] as DemographicJoke;
+                const isFocus = focusJoke === node.joke;
+                const glow = groupGlow?.[node.joke] ?? null;
+                const dimmed = focusJoke !== null && !isFocus;
+                const nodeOpacity = dimmed ? 0.3 : glow !== null ? 0.15 + 0.85 * glow : 1;
+                // Brightness and color fade with overall likes, on top of size: well-liked jokes pop, flops look faded.
+                const shade = {
+                  filter: `brightness(${0.42 + 0.58 * node.liked}) saturate(${0.05 + 0.95 * node.liked}) opacity(${0.55 + 0.45 * node.liked})`,
+                };
+                const groupLift = activeGroup !== null ? (node.lift[activeGroup] ?? null) : null;
+                return (
+                  <g
+                    key={joke.caption_id}
+                    transform={`translate(${node.x ?? 0} ${node.y ?? 0})`}
+                    className="cursor-pointer"
+                    onMouseEnter={() => setHoveredJoke(node.joke)}
+                    onMouseLeave={() => setHoveredJoke(null)}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setSelectedGroup(null);
+                      setSelectedJoke((current) => (current === node.joke ? null : node.joke));
+                    }}
+                  >
+                    <rect
+                      x={-node.half - 4}
+                      y={-node.half - 4}
+                      width={2 * node.half + 8}
+                      height={2 * node.half + 20}
+                      fill="transparent"
+                    />
+                    {glow !== null && activeGroup !== null ? (
+                      // Halo in the active group's color, strongest for the jokes closest to it.
+                      isTags ? (
+                        <circle
+                          r={node.half + 6}
+                          fill="none"
+                          style={{ stroke: answerColor(activeGroup) }}
+                          strokeOpacity={glow}
+                          strokeWidth={2 + 4 * glow}
+                        />
+                      ) : (
+                        <rect
+                          x={-node.half - 6}
+                          y={-node.half - 6}
+                          width={2 * node.half + 12}
+                          height={2 * node.half + 12}
+                          rx={8}
+                          fill="none"
+                          style={{ stroke: answerColor(activeGroup) }}
+                          strokeOpacity={glow}
+                          strokeWidth={2 + 4 * glow}
+                        />
+                      )
+                    ) : null}
+                    {groupLift !== null && activeGroup !== null ? (
+                      // Above the thumbnail, never on it: heart = this group liked it more than the groups' average.
+                      <g
+                        transform={`translate(0 ${-node.half - 14}) scale(0.55)`}
+                        opacity={0.35 + 0.65 * (glow ?? 1)}
+                        className="pointer-events-none"
+                      >
+                        <HeartShape color={answerColor(activeGroup)} sad={groupLift < 0} />
+                      </g>
+                    ) : null}
+                    {isTags ? (
+                      <g opacity={nodeOpacity}>
+                        {isFocus ? (
+                          <circle
+                            r={node.half + 4}
+                            fill="none"
+                            style={{ stroke: "var(--foreground)" }}
+                            strokeWidth={1.5}
+                          />
+                        ) : null}
+                        <circle
+                          r={node.half}
+                          style={{
+                            // Better-liked tags get a stronger fill, so brightness tracks overall likes as size does.
+                            fill: `color-mix(in oklab, var(--foreground) ${Math.round(2 + 30 * node.liked)}%, var(--background))`,
+                            stroke: node.color,
+                          }}
+                          strokeWidth={evidenceWidth(joke.results[groupingIndex], 1.5, 7)}
+                        />
+                        <text
+                          textAnchor="middle"
+                          dominantBaseline="central"
+                          fontSize={10}
+                          fontWeight={600}
+                          style={{ fill: "var(--foreground)" }}
+                          className="pointer-events-none select-none"
+                        >
+                          {formatPercent(rateOf(joke))}
+                        </text>
+                      </g>
+                    ) : (
+                      <g opacity={nodeOpacity}>
+                        {/* The whole image is shown (no cropping); the border color carries the group signal. */}
+                        {isFocus ? (
+                          <rect
+                            x={-node.half - 4}
+                            y={-node.half - 4}
+                            width={2 * node.half + 8}
+                            height={2 * node.half + 8}
+                            rx={6}
+                            fill="none"
+                            style={{ stroke: "var(--foreground)" }}
+                            strokeWidth={1.5}
+                          />
+                        ) : null}
+                        <rect
+                          x={-node.half}
+                          y={-node.half}
+                          width={2 * node.half}
+                          height={2 * node.half}
+                          rx={4}
+                          style={{
+                            fill: "var(--background)",
+                            stroke: node.color,
+                          }}
+                          strokeWidth={evidenceWidth(joke.results[groupingIndex], 1.5, 6)}
+                        />
+                        {joke.image_url ? (
+                          <image
+                            href={joke.image_url}
+                            x={-node.half + 2.5}
+                            y={-node.half + 2.5}
+                            width={2 * node.half - 5}
+                            height={2 * node.half - 5}
+                            preserveAspectRatio="xMidYMid meet"
+                            style={shade}
+                          />
+                        ) : null}
+                      </g>
+                    )}
+                    <text
+                      y={node.half + 10}
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fontSize={9}
+                      fontWeight={600}
+                      style={{
+                        fill: "var(--foreground)",
+                        paintOrder: "stroke",
+                        stroke: "var(--background)",
+                        strokeWidth: 2.5,
+                        opacity: dimmed ? 0.4 : glow !== null ? 0.25 + 0.75 * glow : 1,
+                      }}
+                      className="pointer-events-none select-none"
+                    >
+                      {isTags
+                        ? wrapLabel(joke.text, MAX_LABEL_LINE_CHARS).map((line, index) => (
+                            <tspan key={index} x={0} dy={index === 0 ? 0 : 11}>
+                              {line}
+                            </tspan>
+                          ))
+                        : joke.order + 1}
+                    </text>
+                    <title>
+                      {isTags
+                        ? `${joke.text}: ${joke.joke_count ?? 0} jokes, ${formatPercent(rateOf(joke))} of views liked`
+                        : `#${joke.order + 1}: ${joke.text} (${formatPercent(rateOf(joke))} liked)`}
+                    </title>
+                  </g>
+                );
+              })}
+            </g>
+          </svg>
+        </div>
       </div>
 
       <p className="min-h-5 text-sm">
@@ -963,9 +1028,9 @@ export function DemographicJokes({
           <span className="app-muted">
             <strong>Bigger and brighter</strong> = liked by more people overall ({formatPercent(sizeRange.low)}–
             {formatPercent(sizeRange.high)}) · <strong>closer to a heart</strong> = that group liked it more ·{" "}
-            <strong>thicker line</strong> = higher like rate in that group · <strong>solid border</strong> = likely a
-            real difference, <strong>dashed</strong> = could be chance. Hover a group or a joke to see hearts{" "}
-            <HeartIcon color="var(--muted)" /> and sad faces <HeartIcon color="var(--muted)" sad />.
+            <strong>thicker line</strong> = higher like rate in that group · <strong>thicker border</strong> = more sure
+            the gap is real, not chance. Hover a group or a joke to see hearts <HeartIcon color="var(--muted)" /> and
+            sad faces <HeartIcon color="var(--muted)" sad />.
           </span>
         )}
       </p>
@@ -1030,8 +1095,9 @@ export function DemographicJokes({
             <strong>Thumbnail size</strong> = share of everyone who liked the joke; <strong>line thickness</strong> =
             share of that group who liked it. Because rates bunch up around 50%, both are stretched over the range in
             this study on a log-odds scale (log of liked ÷ not liked): the least-liked joke gets the smallest thumbnail
-            and the most-liked the largest, so small differences are visible. Brightness and color follow the same
-            scale, so the least-liked jokes also look faded. Sizes compare jokes within this study only.
+            and the most-liked the largest, so small differences are visible. Thumbnail size, brightness, and color are
+            sharpened further (the stretched value is raised to the power {POPULARITY_SHARPNESS}), so middling jokes
+            stay small and faded and only the best-liked ones stand out. Sizes compare jokes within this view only.
           </li>
           <li>
             <strong>Hearts:</strong> each group is a heart on the outer ring. For a joke, a group gets a heart if it
@@ -1052,8 +1118,8 @@ export function DemographicJokes({
             <strong>Chance check:</strong> the viewers&apos; group labels are shuffled up to 1,000 times to see how
             often a spread this big happens by luck (stopping early once 20 shuffles match it, since then it is clearly
             chance), then adjusted for testing every joke at once (Benjamini–Hochberg). &ldquo;Likely a real
-            difference&rdquo; (a thick solid border) means the adjusted value is under {JOKE_Q_THRESHOLD}, so about one
-            in ten flagged jokes could still be a fluke.
+            difference&rdquo; (a thick border; the border grows thicker the smaller the adjusted value) means the
+            adjusted value is under {JOKE_Q_THRESHOLD}, so about one in ten flagged jokes could still be a fluke.
           </li>
         </ul>
       </details>

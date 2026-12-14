@@ -32,6 +32,10 @@ export type TagSetSource = {
   tagOf: (audience: JokeAudience) => { name: string; description: string | null } | null;
 };
 
+const UNDERGRAD_EVER_KEY = "undergrad-ever";
+/** Relabeled answer to the undergrad question (see ANSWER_LABELS in answers.ts). */
+const NEVER_UNDERGRAD = "Never undergrad";
+
 /** Shuffles per joke for the per-joke chance check. */
 const JOKE_PERMUTATIONS = 1000;
 
@@ -45,6 +49,24 @@ const buildGroupingSources = (demographics: DemographicAnswers, participantIds: 
     demographics.answersByProfile.get(profileId)?.get(questionId) ?? null;
   const undergradQuestion = demographics.questions.find((question) => question.id === UNDERGRAD_QUESTION_ID);
   const sources = [
+    // Two sides: anyone who has been a Columbia undergrad vs never (mostly grad students). The default view.
+    ...(undergradQuestion
+      ? [
+          {
+            key: UNDERGRAD_EVER_KEY,
+            label: "Undergrad (current or former) vs never",
+            description: `Groups split "${undergradQuestion.text}" into two sides: current or former undergrads vs never undergrads`,
+            questionText: "",
+            seed: 90,
+            single: false,
+            answerFor: (profileId: string) => {
+              const answer = answerOf(profileId, UNDERGRAD_QUESTION_ID);
+              if (!answer) return null;
+              return answer === NEVER_UNDERGRAD ? NEVER_UNDERGRAD : "Current or former undergrad";
+            },
+          },
+        ]
+      : []),
     ...(undergradQuestion
       ? demographics.questions
           .filter((question) => question.id !== UNDERGRAD_QUESTION_ID)
@@ -74,9 +96,15 @@ const buildGroupingSources = (demographics: DemographicAnswers, participantIds: 
   ]
     .map((source) => ({ ...source, ...bucketAnswers(participantIds.map(source.answerFor)) }))
     .filter((source) => source.buckets.length >= 2);
-  // Undergrad status alone first (the most asked-for split), then school + undergrad status, then the rest.
+  // Undergrad vs never first (the most asked-for split), then undergrad status, school + undergrad status, the rest.
   const rank = (key: string) =>
-    key === `q${UNDERGRAD_QUESTION_ID}` ? 0 : key === `q4-q${UNDERGRAD_QUESTION_ID}` ? 1 : 2;
+    key === UNDERGRAD_EVER_KEY
+      ? 0
+      : key === `q${UNDERGRAD_QUESTION_ID}`
+        ? 1
+        : key === `q4-q${UNDERGRAD_QUESTION_ID}`
+          ? 2
+          : 3;
   return sources
     .map((source) => {
       const sizes = source.buckets.map(() => 0);
