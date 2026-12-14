@@ -362,9 +362,16 @@ export function DemographicJokes({
         liked: popularity,
       };
     });
+    // With two groups the left-right position is the whole message, so it is fixed exactly at the gap and overlaps
+    // are resolved by moving thumbnails up or down only. With more groups the pull toward the true spot is strong,
+    // so nudging thumbnails apart can't carry one past the middle to the wrong side.
+    const twoSided = count === 2;
+    if (twoSided) {
+      for (const node of nodes) node.fx = node.targetX;
+    }
     forceSimulation(nodes)
-      .force("x", forceX<MemeNode>((node) => node.targetX).strength(0.5))
-      .force("y", forceY<MemeNode>((node) => node.targetY).strength(0.5))
+      .force("x", forceX<MemeNode>((node) => node.targetX).strength(twoSided ? 0 : 0.8))
+      .force("y", forceY<MemeNode>((node) => node.targetY).strength(twoSided ? 0.08 : 0.8))
       // Room for the square thumbnail plus its number underneath.
       .force(
         "collide",
@@ -374,6 +381,10 @@ export function DemographicJokes({
       .tick(LAYOUT_TICKS);
     // Never let a thumbnail (or its label underneath) run off the panel.
     for (const node of nodes) {
+      if (twoSided) {
+        node.x = node.targetX;
+        node.fx = undefined;
+      }
       const [maxX, maxY] = [frame.halfX - node.half - 6, frame.halfY - node.half - 22];
       node.x = Math.min(Math.max(node.x ?? 0, -maxX), maxX);
       node.y = Math.min(Math.max(node.y ?? 0, -frame.halfY + node.half + 22), maxY);
